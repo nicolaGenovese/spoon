@@ -69,11 +69,6 @@ const markerById = new Map();
 const els = {
   searchInput: document.getElementById("searchInput"),
   results: document.getElementById("results"),
-  totalCount: document.getElementById("totalCount"),
-  visibleCount: document.getElementById("visibleCount"),
-  claimedCount: document.getElementById("claimedCount"),
-  pendingCount: document.getElementById("pendingCount"),
-  unclaimedCount: document.getElementById("unclaimedCount"),
   playerPicker: document.getElementById("playerPicker"),
   filterTabs: document.getElementById("filterTabs"),
   resultSummary: document.getElementById("resultSummary"),
@@ -307,14 +302,6 @@ function shouldCancelClaim(pubId) {
   return summary.requiredRejections > 0 && summary.rejections.length >= summary.requiredRejections;
 }
 
-function getValidatedClaimedCount() {
-  return Object.keys(claims).filter(isClaimValidated).length;
-}
-
-function getPendingClaimedCount() {
-  return Object.keys(claims).filter(pubId => !isClaimValidated(pubId)).length;
-}
-
 // Elimina spunte e voti salvati se l'API non restituisce più quel pub o giocatore.
 function cleanClaims() {
   const validPubIds = new Set(pubs.map(pub => String(pub.id)));
@@ -383,12 +370,7 @@ function renderFilterTabs() {
     .join("");
 }
 
-function updateCounters() {
-  const occupiedCount = Object.keys(claims).length;
-  els.totalCount.textContent = String(pubs.length);
-  els.claimedCount.textContent = String(getValidatedClaimedCount());
-  els.pendingCount.textContent = String(getPendingClaimedCount());
-  els.unclaimedCount.textContent = String(Math.max(pubs.length - occupiedCount, 0));
+function updateSidebarControls() {
   renderPlayerPicker();
   renderFilterTabs();
   updateResultSummary();
@@ -803,7 +785,6 @@ function renderMarkers() {
 }
 
 function renderResults() {
-  els.visibleCount.textContent = String(filteredPubs.length);
   updateResultSummary();
 
   if (!pubs.length) {
@@ -878,7 +859,7 @@ function resultOwnerHTML(pub, claimedBy) {
 function render() {
   renderMarkers();
   renderResults();
-  updateCounters();
+  updateSidebarControls();
 }
 
 function filterPubs(options = {}) {
@@ -980,7 +961,7 @@ els.results.addEventListener("keydown", event => {
 });
 
 renderPlayerPicker();
-updateCounters();
+updateSidebarControls();
 
 try {
   loadPubsFromAPI();

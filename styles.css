@@ -162,7 +162,6 @@ input[type="search"]:focus {
 }
 
 .row > *,
-.stats > *,
 .filter-tabs > *,
 .player-picker > * {
   min-width: 0;
@@ -346,34 +345,6 @@ input:focus-visible,
 
 .filter-tab.is-active .filter-count {
   background: rgba(255, 255, 255, 0.22);
-}
-
-.stats {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.stat {
-  min-height: 58px;
-  padding: 9px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
-}
-
-.stat strong {
-  display: block;
-  margin-bottom: 4px;
-  font-size: 20px;
-  line-height: 1;
-}
-
-.stat span {
-  display: block;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.25;
 }
 
 .results {
@@ -643,10 +614,6 @@ input:focus-visible,
   .result-summary,
   .filter-count {
     display: none;
-  }
-
-  .stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .card-top {

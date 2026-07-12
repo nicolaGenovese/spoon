@@ -45,6 +45,16 @@ L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
 }).addTo(map);
 
 const markersLayer = L.layerGroup().addTo(map);
+const userLocationLayer = L.layerGroup().addTo(map);
+const EARTH_RADIUS_METERS = 6371000;
+const NEARBY_PUB_ZOOM = 17;
+const GPS_DESIRED_ACCURACY_METERS = 25;
+const GPS_MAX_WAIT_MS = 16000;
+const GEOLOCATION_ERROR = {
+  PERMISSION_DENIED: 1,
+  POSITION_UNAVAILABLE: 2,
+  TIMEOUT: 3
+};
 const freeMarkerStyle = {
   radius: 6.5,
   color: "#ffffff",
@@ -64,6 +74,7 @@ let activePlayerId = loadActivePlayerId();
 let activeFilter = loadActiveFilter();
 let cloudClient = null;
 let selectedPubId = "";
+let isLocating = false;
 const markerById = new Map();
 
 const els = {
@@ -415,7 +426,7 @@ function updateResultSummary() {
   const noun = filteredPubs.length === 1 ? "risultato" : "risultati";
   els.resultSummary.textContent = filteredPubs.length + " " + noun;
   els.clearBtn.disabled = !getSearchQuery() && activeFilter === "all";
-  els.fitBtn.disabled = !filteredPubs.length;
+  els.fitBtn.disabled = isLocating || !pubs.length;
 }
 
 function setActiveFilter(filterId, options = {}) {
@@ -871,9 +882,236 @@ function filterPubs(options = {}) {
 }
 
 function fitToVisible(animate = true) {
-  if (!filteredPubs.length) return;
-  const bounds = L.latLngBounds(filteredPubs.map(pub => [pub.lat, pub.lng]));
+  const pubsToFit = filteredPubs.length ? filteredPubs : pubs;
+  if (!pubsToFit.length) return;
+  const bounds = L.latLngBounds(pubsToFit.map(pub => [pub.lat, pub.lng]));
   map.fitBounds(bounds, { padding: [40, 40], animate, maxZoom: 14 });
+}
+
+function setLocating(value) {
+  isLocating = value;
+  els.fitBtn.textContent = value ? "Localizzo..." : "Centra mappa";
+  updateResultSummary();
+}
+
+function positionAccuracy(position) {
+  return Number.isFinite(position.coords.accuracy) ? position.coords.accuracy : Infinity;
+}
+
+function getCurrentGPSPosition() {
+  return new Promise((resolve, reject) => {
+    let bestPosition = null;
+    let settled = false;
+    let timeoutId = null;
+    let watchId = null;
+
+    function cleanup() {
+      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+      window.clearTimeout(timeoutId);
+    }
+
+    function finish(position) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(position);
+    }
+
+    function fail(error) {
+      if (settled) return;
+      if (bestPosition && (!error || error.code !== GEOLOCATION_ERROR.PERMISSION_DENIED)) {
+        finish(bestPosition);
+        return;
+      }
+
+      settled = true;
+      cleanup();
+      reject(error);
+    }
+
+    function handlePosition(position) {
+      const accuracy = positionAccuracy(position);
+      if (!bestPosition || accuracy < positionAccuracy(bestPosition)) {
+        bestPosition = position;
+      }
+
+      if (Number.isFinite(accuracy)) {
+        setStatus("Aggancio GPS in corso, precisione circa " + formatDistance(accuracy) + ".", "");
+      } else {
+        setStatus("Aggancio GPS in corso...", "");
+      }
+
+      if (accuracy <= GPS_DESIRED_ACCURACY_METERS) {
+        finish(position);
+      }
+    }
+
+    const options = {
+      enableHighAccuracy: true,
+      maximumAge: 0,
+      timeout: GPS_MAX_WAIT_MS
+    };
+
+    timeoutId = window.setTimeout(() => {
+      fail({ code: GEOLOCATION_ERROR.TIMEOUT });
+    }, GPS_MAX_WAIT_MS);
+    watchId = navigator.geolocation.watchPosition(handlePosition, fail, options);
+  });
+}
+
+function toRadians(degrees) {
+  return degrees * Math.PI / 180;
+}
+
+function distanceMeters(fromLat, fromLng, toLat, toLng) {
+  const fromRadians = toRadians(fromLat);
+  const toRadiansValue = toRadians(toLat);
+  const deltaLat = toRadians(toLat - fromLat);
+  const deltaLng = toRadians(toLng - fromLng);
+  const halfChord = Math.sin(deltaLat / 2) ** 2
+    + Math.cos(fromRadians) * Math.cos(toRadiansValue) * Math.sin(deltaLng / 2) ** 2;
+
+  return 2 * EARTH_RADIUS_METERS * Math.atan2(Math.sqrt(halfChord), Math.sqrt(1 - halfChord));
+}
+
+function findNearestPub(coords) {
+  return pubs.reduce((nearest, pub) => {
+    const distance = distanceMeters(coords.latitude, coords.longitude, pub.lat, pub.lng);
+    if (!nearest || distance < nearest.distanceMeters) {
+      return { pub, distanceMeters: distance };
+    }
+
+    return nearest;
+  }, null);
+}
+
+function formatDistance(meters) {
+  if (meters < 1000) return Math.round(meters) + " m";
+  const value = meters / 1000;
+  const formatter = new Intl.NumberFormat("it-IT", {
+    maximumFractionDigits: value < 10 ? 1 : 0
+  });
+  return formatter.format(value) + " km";
+}
+
+function ensurePubVisible(pubId) {
+  if (filteredPubs.some(pub => pub.id === pubId)) return;
+
+  els.searchInput.value = "";
+  activeFilter = "all";
+  saveActiveFilter();
+  filterPubs({ fit: false });
+}
+
+function renderUserLocation(position) {
+  const coords = position.coords;
+  const latLng = [coords.latitude, coords.longitude];
+  const accuracy = Number.isFinite(coords.accuracy) ? Math.max(coords.accuracy, 20) : 40;
+
+  userLocationLayer.clearLayers();
+  L.circle(latLng, {
+    radius: accuracy,
+    color: "#2563eb",
+    weight: 1.5,
+    opacity: 0.55,
+    fillColor: "#2563eb",
+    fillOpacity: 0.08
+  }).addTo(userLocationLayer);
+  L.circleMarker(latLng, {
+    radius: 6,
+    color: "#ffffff",
+    weight: 2,
+    fillColor: "#2563eb",
+    fillOpacity: 1
+  }).addTo(userLocationLayer).bindTooltip("La tua posizione GPS");
+}
+
+function focusNearestPubFromGPS(nearest, position) {
+  const pub = nearest.pub;
+  const marker = markerById.get(pub.id);
+  const userLatLng = L.latLng(position.coords.latitude, position.coords.longitude);
+  const pubLatLng = L.latLng(pub.lat, pub.lng);
+  const accuracy = Number.isFinite(position.coords.accuracy) ? position.coords.accuracy : 0;
+
+  selectedPubId = pub.id;
+  renderResults();
+  scrollSelectedResult();
+
+  if (nearest.distanceMeters <= Math.max(accuracy, 80)) {
+    map.setView(pubLatLng, NEARBY_PUB_ZOOM, { animate: true });
+  } else {
+    const bounds = L.latLngBounds([userLatLng, pubLatLng]);
+    bounds.extend(userLatLng.toBounds(Math.max(accuracy, 80)));
+    map.fitBounds(bounds, { padding: [48, 48], animate: true, maxZoom: NEARBY_PUB_ZOOM });
+  }
+
+  if (marker) marker.openPopup();
+}
+
+function geolocationUnavailableMessage() {
+  const secureContextHint = window.isSecureContext ? "" : " Apri la pagina da HTTPS o localhost per abilitarlo.";
+  return "GPS non disponibile in questo browser." + secureContextHint;
+}
+
+function geolocationErrorMessage(error) {
+  if (error && error.code === GEOLOCATION_ERROR.PERMISSION_DENIED) {
+    return "Accesso GPS negato. Consenti la posizione e riprova.";
+  }
+
+  if (error && error.code === GEOLOCATION_ERROR.POSITION_UNAVAILABLE) {
+    return "Posizione GPS non disponibile. Mostro i risultati visibili.";
+  }
+
+  if (error && error.code === GEOLOCATION_ERROR.TIMEOUT) {
+    return "GPS troppo lento a rispondere. Mostro i risultati visibili.";
+  }
+
+  return "Non riesco a leggere la posizione GPS. Mostro i risultati visibili.";
+}
+
+async function centerMapFromGPS() {
+  if (!pubs.length) return;
+  userLocationLayer.clearLayers();
+
+  if (!navigator.geolocation) {
+    setStatus(geolocationUnavailableMessage(), "bad");
+    fitToVisible();
+    return;
+  }
+
+  setLocating(true);
+  setStatus("Richiedo accesso GPS...", "");
+
+  try {
+    const position = await getCurrentGPSPosition();
+    const nearest = findNearestPub(position.coords);
+    if (!nearest) {
+      setStatus("Nessun pub disponibile per la posizione GPS.", "bad");
+      fitToVisible();
+      return;
+    }
+
+    ensurePubVisible(nearest.pub.id);
+    renderUserLocation(position);
+    focusNearestPubFromGPS(nearest, position);
+    const accuracy = positionAccuracy(position);
+    const accuracyText = Number.isFinite(accuracy) ? ", precisione GPS circa " + formatDistance(accuracy) : "";
+    setStatus(
+      "Pub più vicino alla tua posizione GPS: "
+        + nearest.pub.name
+        + " ("
+        + formatDistance(nearest.distanceMeters)
+        + accuracyText
+        + ").",
+      "good"
+    );
+  } catch (error) {
+    console.warn("Geolocalizzazione non riuscita", error);
+    setStatus(geolocationErrorMessage(error), "bad");
+    fitToVisible();
+  } finally {
+    setLocating(false);
+  }
 }
 
 function focusPub(id) {
@@ -926,7 +1164,7 @@ els.filterTabs.addEventListener("click", event => {
 });
 
 els.searchInput.addEventListener("input", filterPubs);
-els.fitBtn.addEventListener("click", () => fitToVisible());
+els.fitBtn.addEventListener("click", centerMapFromGPS);
 els.clearBtn.addEventListener("click", () => {
   els.searchInput.value = "";
   setActiveFilter("all");

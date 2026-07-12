@@ -13,6 +13,8 @@ const CLAIMS_STORAGE_KEY = "wetherspoonPubRace.claims.api.v1";
 const CLAIM_VOTES_STORAGE_KEY = "wetherspoonPubRace.claimVotes.api.v1";
 const ACTIVE_PLAYER_STORAGE_KEY = "wetherspoonPubRace.activePlayer.v1";
 const ACTIVE_FILTER_STORAGE_KEY = "wetherspoonPubRace.activeFilter.v1";
+const PUBS_CACHE_STORAGE_KEY = "wetherspoonPubRace.pubs.cache.v1";
+const PUBS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 const PLAYERS = [
   { id: "daniel", name: "Daniel", color: "#991b1b", dark: "#7f1d1d" },
@@ -28,6 +30,7 @@ const FILTERS = [
   { id: "mine", label: "Miei" }
 ];
 const FILTER_BY_ID = new Map(FILTERS.map(filter => [filter.id, filter]));
+const mobileSheetQuery = window.matchMedia("(max-width: 900px)");
 
 const mapElement = document.getElementById("map");
 const map = L.map(mapElement, {
@@ -75,16 +78,23 @@ let activeFilter = loadActiveFilter();
 let cloudClient = null;
 let selectedPubId = "";
 let isLocating = false;
+let isLoadingPubs = false;
+let lastUserCoords = null;
 const markerById = new Map();
 
 const els = {
+  sidebar: document.getElementById("sidebar"),
+  mobileSheetBar: document.getElementById("mobileSheetBar"),
+  sheetToggleBtn: document.getElementById("sheetToggleBtn"),
   searchInput: document.getElementById("searchInput"),
   results: document.getElementById("results"),
   playerPicker: document.getElementById("playerPicker"),
   filterTabs: document.getElementById("filterTabs"),
   resultSummary: document.getElementById("resultSummary"),
   fitBtn: document.getElementById("fitBtn"),
+  nearMeBtn: document.getElementById("nearMeBtn"),
   clearBtn: document.getElementById("clearBtn"),
+  refreshDataBtn: document.getElementById("refreshDataBtn"),
   statusDot: document.getElementById("statusDot"),
   statusText: document.getElementById("statusText")
 };
@@ -107,6 +117,49 @@ window.addEventListener("resize", scheduleMapRefresh);
 if ("ResizeObserver" in window) {
   const resizeObserver = new ResizeObserver(scheduleMapRefresh);
   resizeObserver.observe(mapElement);
+}
+
+function isMobileSheetLayout() {
+  return mobileSheetQuery.matches;
+}
+
+function setMobileSheetExpanded(expanded) {
+  if (!isMobileSheetLayout()) {
+    document.body.classList.remove("sheet-collapsed");
+    els.sheetToggleBtn.textContent = "Mappa";
+    els.sheetToggleBtn.setAttribute("aria-expanded", "true");
+    scheduleMapRefresh();
+    return;
+  }
+
+  document.body.classList.toggle("sheet-collapsed", !expanded);
+  els.sheetToggleBtn.textContent = expanded ? "Mappa" : "Elenco";
+  els.sheetToggleBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+  scheduleMapRefresh();
+}
+
+function syncMobileSheetLayout() {
+  if (!isMobileSheetLayout()) {
+    setMobileSheetExpanded(true);
+    return;
+  }
+
+  if (!document.body.dataset.sheetInitialized) {
+    document.body.dataset.sheetInitialized = "true";
+    setMobileSheetExpanded(false);
+  }
+}
+
+function toggleMobileSheet() {
+  const isCollapsed = document.body.classList.contains("sheet-collapsed");
+  setMobileSheetExpanded(isCollapsed);
+}
+
+syncMobileSheetLayout();
+if (mobileSheetQuery.addEventListener) {
+  mobileSheetQuery.addEventListener("change", syncMobileSheetLayout);
+} else {
+  mobileSheetQuery.addListener(syncMobileSheetLayout);
 }
 
 function setStatus(message, type = "") {
@@ -296,12 +349,21 @@ function getVoteSummary(pubId) {
   const eligibleVoters = PLAYERS.filter(player => !claimedBy || player.id !== claimedBy.id);
   const approvals = eligibleVoters.filter(player => votes[player.id] === "approve");
   const rejections = eligibleVoters.filter(player => votes[player.id] === "reject");
+  const pending = eligibleVoters.filter(player => !votes[player.id]);
 
   return {
     approvals,
     rejections,
+    pending,
     requiredRejections: eligibleVoters.length
   };
+}
+
+function playerNamesText(players) {
+  const names = players.map(player => player.name);
+  if (!names.length) return "";
+  if (names.length === 1) return names[0];
+  return names.slice(0, -1).join(", ") + " e " + names[names.length - 1];
 }
 
 function isClaimValidated(pubId) {
@@ -426,7 +488,9 @@ function updateResultSummary() {
   const noun = filteredPubs.length === 1 ? "risultato" : "risultati";
   els.resultSummary.textContent = filteredPubs.length + " " + noun;
   els.clearBtn.disabled = !getSearchQuery() && activeFilter === "all";
-  els.fitBtn.disabled = isLocating || !pubs.length;
+  els.fitBtn.disabled = isLoadingPubs || !pubs.length;
+  els.nearMeBtn.disabled = isLocating || isLoadingPubs || !pubs.length;
+  els.refreshDataBtn.disabled = isLoadingPubs;
 }
 
 function setActiveFilter(filterId, options = {}) {
@@ -582,18 +646,26 @@ async function voteOnClaim(pubId, voterId, vote) {
 
 function validationStateHTML(pub) {
   const summary = getVoteSummary(pub.id);
-  const approvals = summary.approvals.map(player => player.name).join(", ");
-  const rejections = summary.rejections.map(player => player.name).join(", ");
+  const approvals = playerNamesText(summary.approvals);
+  const rejections = playerNamesText(summary.rejections);
+  const pending = playerNamesText(summary.pending);
 
   if (summary.approvals.length) {
-    return '<div class="popup-state claimed" style="' + claimStyleVars(summary.approvals[0]) + '">Validato da ' + escapeHTML(approvals) + '</div>';
+    return [
+      '<div class="popup-state claimed" style="' + claimStyleVars(summary.approvals[0]) + '">Validato da ' + escapeHTML(approvals) + '</div>',
+      pending ? '<div class="popup-detail">Ancora senza voto: ' + escapeHTML(pending) + '</div>' : ""
+    ].join("");
   }
 
   if (summary.rejections.length) {
-    return '<div class="popup-state rejected">Rifiutato da ' + escapeHTML(rejections) + '</div>';
+    return [
+      '<div class="popup-state rejected">Contestato da ' + escapeHTML(rejections),
+      ' (' + summary.rejections.length + '/' + summary.requiredRejections + ' rifiuti)</div>',
+      pending ? '<div class="popup-detail">' + (summary.pending.length === 1 ? "Manca: " : "Mancano: ") + escapeHTML(pending) + '</div>' : ""
+    ].join("");
   }
 
-  return '<div class="popup-state pending">In attesa di validazione</div>';
+  return '<div class="popup-state pending">In attesa di ' + escapeHTML(pending || "validazione") + '</div>';
 }
 
 function voteControlsHTML(pub, activePlayer, claimedBy) {
@@ -719,39 +791,135 @@ function dedupePubs(pubsToDedupe) {
   return Array.from(byId.values());
 }
 
-async function loadPubsFromAPI() {
+function readPubsCache(options = {}) {
   try {
-    setStatus("Caricamento dati pub Wetherspoon...", "");
-    const firstPage = await fetchAPIPubsPage(1);
-    const totalPages = Math.max(firstPage.totalPages, 1);
-    const remainingPages = [];
-
-    for (let page = 2; page <= totalPages; page += 1) {
-      remainingPages.push(fetchAPIPubsPage(page));
+    const cache = JSON.parse(localStorage.getItem(PUBS_CACHE_STORAGE_KEY) || "null");
+    if (!cache || typeof cache !== "object" || !Array.isArray(cache.pubs) || !Number.isFinite(cache.savedAt)) {
+      return null;
     }
 
-    const remainingResults = await Promise.all(remainingPages);
-    const data = [firstPage, ...remainingResults].flatMap(result => result.data);
+    if (!options.allowStale && Date.now() - cache.savedAt > PUBS_CACHE_TTL_MS) {
+      return null;
+    }
 
-    if (!data.length) throw new Error("API senza pub");
+    const cachedPubs = cache.pubs.filter(pub => (
+      pub
+      && typeof pub.id === "string"
+      && typeof pub.name === "string"
+      && Number.isFinite(pub.lat)
+      && Number.isFinite(pub.lng)
+    ));
 
-    const normalizedPubs = data
-      .map(normalizeAPIPub)
-      .filter(pub => Number.isFinite(pub.lat) && Number.isFinite(pub.lng));
+    if (!cachedPubs.length) return null;
 
-    pubs = dedupePubs(normalizedPubs);
+    return {
+      pubs: cachedPubs,
+      duplicateCount: Number(cache.duplicateCount || 0),
+      savedAt: cache.savedAt
+    };
+  } catch (error) {
+    console.warn("Cache pub non leggibile", error);
+    return null;
+  }
+}
+
+function savePubsCache(payload) {
+  try {
+    localStorage.setItem(PUBS_CACHE_STORAGE_KEY, JSON.stringify(payload));
+  } catch (error) {
+    console.warn("Cache pub non salvata", error);
+  }
+}
+
+function formatCacheAge(savedAt) {
+  const ageMs = Math.max(Date.now() - savedAt, 0);
+  const minutes = Math.round(ageMs / 60000);
+  if (minutes < 1) return "aggiornata ora";
+  if (minutes < 60) return "aggiornata " + minutes + " min fa";
+
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return "aggiornata " + hours + " h fa";
+
+  const days = Math.round(hours / 24);
+  return "aggiornata " + days + " g fa";
+}
+
+async function fetchPubsFromAPI() {
+  const firstPage = await fetchAPIPubsPage(1);
+  const totalPages = Math.max(firstPage.totalPages, 1);
+  const remainingPages = [];
+
+  for (let page = 2; page <= totalPages; page += 1) {
+    remainingPages.push(fetchAPIPubsPage(page));
+  }
+
+  const remainingResults = await Promise.all(remainingPages);
+  const data = [firstPage, ...remainingResults].flatMap(result => result.data);
+
+  if (!data.length) throw new Error("API senza pub");
+
+  const normalizedPubs = data
+    .map(normalizeAPIPub)
+    .filter(pub => Number.isFinite(pub.lat) && Number.isFinite(pub.lng));
+  const dedupedPubs = dedupePubs(normalizedPubs);
+
+  return {
+    pubs: dedupedPubs,
+    duplicateCount: normalizedPubs.length - dedupedPubs.length,
+    savedAt: Date.now()
+  };
+}
+
+function setPubsLoading(value) {
+  isLoadingPubs = value;
+  els.refreshDataBtn.textContent = value ? "Aggiorno..." : "Aggiorna dati";
+  updateResultSummary();
+}
+
+async function loadPubsFromAPI(options = {}) {
+  const forceRefresh = options.forceRefresh === true;
+  let loadedFromCache = false;
+  let loadedFromStaleCache = false;
+
+  try {
+    setPubsLoading(true);
+    setStatus(forceRefresh ? "Aggiornamento dati pub Wetherspoon..." : "Caricamento dati pub Wetherspoon...", "");
+
+    let pubPayload = forceRefresh ? null : readPubsCache();
+    loadedFromCache = Boolean(pubPayload);
+
+    if (!pubPayload) {
+      try {
+        pubPayload = await fetchPubsFromAPI();
+        savePubsCache(pubPayload);
+      } catch (error) {
+        const staleCache = readPubsCache({ allowStale: true });
+        if (!staleCache) throw error;
+
+        console.warn("API pub non raggiungibile, uso cache locale", error);
+        pubPayload = staleCache;
+        loadedFromCache = true;
+        loadedFromStaleCache = true;
+      }
+    }
+
+    pubs = pubPayload.pubs;
     const cloudLoaded = await loadCloudClaims();
     cleanClaims();
 
-    const duplicateCount = normalizedPubs.length - pubs.length;
     const details = [];
-    if (duplicateCount) details.push(duplicateCount + " duplicati esclusi");
+    details.push(
+      loadedFromCache
+        ? (loadedFromStaleCache ? "cache locale non aggiornata" : "cache locale") + ", " + formatCacheAge(pubPayload.savedAt)
+        : "dati live"
+    );
+    if (pubPayload.duplicateCount) details.push(pubPayload.duplicateCount + " duplicati esclusi");
     if (cloudLoaded) details.push("database condiviso attivo");
     if (isCloudConfigured() && !cloudLoaded) details.push("database condiviso non raggiungibile");
-    const detailText = details.length ? " (" + details.join(", ") + ")." : ".";
+    const detailText = " (" + details.join(", ") + ").";
     setStatus(
-      "Dati aggiornati. " + pubs.length + " pub in gioco" + detailText,
-      cloudLoaded || !isCloudConfigured() ? "good" : "bad"
+      "Dati " + (loadedFromCache ? "caricati" : "aggiornati") + ". " + pubs.length + " pub in gioco" + detailText,
+      (cloudLoaded || !isCloudConfigured()) && !loadedFromStaleCache ? "good" : "bad"
     );
     filterPubs({ fit: false });
     scheduleMapRefresh();
@@ -760,6 +928,8 @@ async function loadPubsFromAPI() {
     console.error(error);
     setStatus("Non riesco a caricare i pub Wetherspoon.", "bad");
     els.results.innerHTML = '<div class="empty">Dati non caricati. Controlla la connessione e riprova.</div>';
+  } finally {
+    setPubsLoading(false);
   }
 }
 
@@ -773,6 +943,7 @@ function popupHTML(pub) {
   return [
     '<div class="popup-title">' + escapeHTML(pub.name) + '</div>',
     '<div class="popup-address">' + escapeHTML(address) + '</div>',
+    distanceHTML(pub, "popup-distance"),
     phone,
     link,
     claimControlsHTML(pub)
@@ -823,6 +994,7 @@ function renderResults() {
       const locality = [pub.locality, pub.region].filter(Boolean).join(", ");
       const localityLine = [locality, pub.postcode].filter(Boolean).join(" - ");
       const owner = claimedBy ? resultOwnerHTML(pub, claimedBy) : "";
+      const distance = distanceHTML(pub, "card-distance");
       return [
         '<article class="' + articleClass + '" data-id="' + escapeAttr(pub.id) + '"' + articleStyle,
         ' role="button" tabindex="0" aria-label="Apri ' + escapeAttr(pub.name) + ' sulla mappa">',
@@ -832,6 +1004,7 @@ function renderResults() {
         '</div>',
         localityLine ? '<div class="card-locality">' + escapeHTML(localityLine) + '</div>' : "",
         '<div class="card-meta">' + escapeHTML(address) + '</div>',
+        distance,
         owner,
         '</article>'
       ].join("");
@@ -848,22 +1021,33 @@ function resultStateHTML(pub, claimedBy) {
 
   const summary = getVoteSummary(pub.id);
   if (summary.approvals.length) {
-    return '<div class="card-state claimed" style="' + claimStyleVars(claimedBy) + '">Validato</div>';
+    return '<div class="card-state claimed" style="' + claimStyleVars(claimedBy) + '">Validato ' + summary.approvals.length + '/' + summary.requiredRejections + '</div>';
   }
 
   if (summary.rejections.length) {
-    return '<div class="card-state rejected">Contestato</div>';
+    return '<div class="card-state rejected">Contestato ' + summary.rejections.length + '/' + summary.requiredRejections + '</div>';
   }
 
-  return '<div class="card-state pending">In attesa</div>';
+  return '<div class="card-state pending">Attesa 0/' + summary.requiredRejections + '</div>';
 }
 
 function resultOwnerHTML(pub, claimedBy) {
   const summary = getVoteSummary(pub.id);
-  const prefix = summary.approvals.length ? "Validato per " : "Segnato da ";
-  const text = summary.rejections.length && !summary.approvals.length
-    ? "Contestato per " + claimedBy.name + " (" + summary.rejections.length + "/" + summary.requiredRejections + ")"
-    : prefix + claimedBy.name;
+  const pending = playerNamesText(summary.pending);
+  const approvals = playerNamesText(summary.approvals);
+  const rejections = playerNamesText(summary.rejections);
+  let text = "Segnato da " + claimedBy.name;
+
+  if (summary.approvals.length) {
+    text = "Validato da " + approvals + " per " + claimedBy.name;
+  } else if (summary.rejections.length) {
+    text = "Contestato da " + rejections + " per " + claimedBy.name;
+  }
+
+  if (pending) {
+    text += ". " + (summary.pending.length === 1 ? "Manca " : "Mancano ") + pending;
+  }
+
   return '<div class="card-owner" style="' + claimStyleVars(claimedBy) + '">' + escapeHTML(text) + '</div>';
 }
 
@@ -875,7 +1059,9 @@ function render() {
 
 function filterPubs(options = {}) {
   const query = getSearchQuery();
-  filteredPubs = pubs.filter(pub => pubMatchesFilter(pub, activeFilter) && pubMatchesSearch(pub, query));
+  filteredPubs = sortPubsByDistance(
+    pubs.filter(pub => pubMatchesFilter(pub, activeFilter) && pubMatchesSearch(pub, query))
+  );
 
   render();
   if (options.fit !== false) fitToVisible(false);
@@ -890,7 +1076,7 @@ function fitToVisible(animate = true) {
 
 function setLocating(value) {
   isLocating = value;
-  els.fitBtn.textContent = value ? "Localizzo..." : "Centra mappa";
+  els.nearMeBtn.textContent = value ? "Localizzo..." : "Vicino a me";
   updateResultSummary();
 }
 
@@ -994,13 +1180,44 @@ function formatDistance(meters) {
   return formatter.format(value) + " km";
 }
 
+function setLastUserPosition(position) {
+  lastUserCoords = {
+    latitude: position.coords.latitude,
+    longitude: position.coords.longitude,
+    accuracy: positionAccuracy(position),
+    timestamp: position.timestamp || Date.now()
+  };
+}
+
+function distanceFromUser(pub) {
+  if (!lastUserCoords) return null;
+  return distanceMeters(lastUserCoords.latitude, lastUserCoords.longitude, pub.lat, pub.lng);
+}
+
+function sortPubsByDistance(pubsToSort) {
+  if (!lastUserCoords) return pubsToSort;
+
+  return pubsToSort.slice().sort((firstPub, secondPub) => {
+    const firstDistance = distanceFromUser(firstPub);
+    const secondDistance = distanceFromUser(secondPub);
+    return firstDistance - secondDistance;
+  });
+}
+
+function distanceHTML(pub, className) {
+  const distance = distanceFromUser(pub);
+  if (!Number.isFinite(distance)) return "";
+  return '<div class="' + className + '">Distanza da te: ' + escapeHTML(formatDistance(distance)) + '</div>';
+}
+
 function ensurePubVisible(pubId) {
-  if (filteredPubs.some(pub => pub.id === pubId)) return;
+  if (filteredPubs.some(pub => pub.id === pubId)) return false;
 
   els.searchInput.value = "";
   activeFilter = "all";
   saveActiveFilter();
   filterPubs({ fit: false });
+  return true;
 }
 
 function renderUserLocation(position) {
@@ -1084,6 +1301,7 @@ async function centerMapFromGPS() {
 
   try {
     const position = await getCurrentGPSPosition();
+    setLastUserPosition(position);
     const nearest = findNearestPub(position.coords);
     if (!nearest) {
       setStatus("Nessun pub disponibile per la posizione GPS.", "bad");
@@ -1091,7 +1309,9 @@ async function centerMapFromGPS() {
       return;
     }
 
-    ensurePubVisible(nearest.pub.id);
+    if (!ensurePubVisible(nearest.pub.id)) {
+      filterPubs({ fit: false });
+    }
     renderUserLocation(position);
     focusNearestPubFromGPS(nearest, position);
     const accuracy = positionAccuracy(position);
@@ -1124,6 +1344,7 @@ function focusPub(id) {
   if (!pub || !marker) return;
   map.setView([pub.lat, pub.lng], 15, { animate: true });
   marker.openPopup();
+  if (isMobileSheetLayout()) setMobileSheetExpanded(false);
 }
 
 function scrollSelectedResult() {
@@ -1150,7 +1371,29 @@ function escapeAttr(value) {
   return escapeHTML(value).replaceAll("`", "&#096;");
 }
 
-// Eventi UI: giocatori, ricerca, centratura mappa e azioni nei popup.
+function registerServiceWorker() {
+  if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js").catch(error => {
+      console.warn("Service worker non registrato", error);
+    });
+  });
+}
+
+// Eventi UI: giocatori, ricerca, mappa e azioni nei popup.
+els.sheetToggleBtn.addEventListener("click", event => {
+  event.stopPropagation();
+  toggleMobileSheet();
+});
+
+els.mobileSheetBar.addEventListener("click", event => {
+  if (event.target.closest("button")) return;
+  if (document.body.classList.contains("sheet-collapsed")) {
+    setMobileSheetExpanded(true);
+  }
+});
+
 els.playerPicker.addEventListener("click", event => {
   const button = event.target.closest("[data-player-id]");
   if (!button) return;
@@ -1164,7 +1407,9 @@ els.filterTabs.addEventListener("click", event => {
 });
 
 els.searchInput.addEventListener("input", filterPubs);
-els.fitBtn.addEventListener("click", centerMapFromGPS);
+els.fitBtn.addEventListener("click", () => fitToVisible());
+els.nearMeBtn.addEventListener("click", centerMapFromGPS);
+els.refreshDataBtn.addEventListener("click", () => loadPubsFromAPI({ forceRefresh: true }));
 els.clearBtn.addEventListener("click", () => {
   els.searchInput.value = "";
   setActiveFilter("all");
@@ -1200,6 +1445,7 @@ els.results.addEventListener("keydown", event => {
 
 renderPlayerPicker();
 updateSidebarControls();
+registerServiceWorker();
 
 try {
   loadPubsFromAPI();

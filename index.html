@@ -3,7 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#7c1d1d" />
   <title>Wetherspoon Pub Race</title>
+  <link rel="manifest" href="manifest.json" />
 
   <!-- Leaflet fornisce la mappa interattiva basata su OpenStreetMap. -->
   <link
@@ -27,7 +29,13 @@
 <body>
   <main class="app">
     <!-- Sidebar: stato, giocatori, ricerca e risultati. -->
-    <aside>
+    <aside id="sidebar">
+      <div id="mobileSheetBar" class="mobile-sheet-bar">
+        <span class="sheet-grip" aria-hidden="true"></span>
+        <strong>Pub e filtri</strong>
+        <button id="sheetToggleBtn" class="secondary" type="button" aria-controls="sidebar" aria-expanded="true">Mappa</button>
+      </div>
+
       <div class="brand">
         <div class="logo">JDW</div>
         <div>
@@ -41,6 +49,7 @@
           <span id="statusDot" class="dot"></span>
           <span id="statusText">Caricamento dati pub Wetherspoon...</span>
         </div>
+        <button id="refreshDataBtn" class="secondary refresh-data" type="button">Aggiorna dati</button>
       </div>
 
       <div class="panel">
@@ -61,6 +70,7 @@
         <input id="searchInput" type="search" placeholder="Cerca nome, città, postcode, regione..." />
         <div class="row search-actions">
           <button id="fitBtn">Centra mappa</button>
+          <button id="nearMeBtn">Vicino a me</button>
           <button id="clearBtn" class="secondary">Reset</button>
         </div>
       </div>

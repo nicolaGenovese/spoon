@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Wetherspoon Pub Race">
+  <rect width="512" height="512" rx="96" fill="#7c1d1d"/>
+  <circle cx="256" cy="256" r="178" fill="#fff1f2"/>
+  <path d="M173 163h166c18 0 32 14 32 32v50c0 18-14 32-32 32h-18v72c0 14-11 25-25 25h-80c-14 0-25-11-25-25v-72h-18c-18 0-32-14-32-32v-50c0-18 14-32 32-32Z" fill="#7c1d1d"/>
+  <path d="M204 207h104v34H204v-34Zm28 72h48v55h-48v-55Z" fill="#fff1f2"/>
+  <path d="M150 389h212" stroke="#7c1d1d" stroke-width="28" stroke-linecap="round"/>
+</svg>

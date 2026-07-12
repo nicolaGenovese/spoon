@@ -97,7 +97,13 @@ h1 {
 }
 
 .status-panel {
+  display: grid;
+  gap: 10px;
   background: var(--surface);
+}
+
+.mobile-sheet-bar {
+  display: none;
 }
 
 .panel-heading {
@@ -159,6 +165,7 @@ input[type="search"]:focus {
 
 .search-actions {
   margin-top: 8px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .row > *,
@@ -415,6 +422,13 @@ input:focus-visible,
   color: var(--claim-color);
   font-size: 12px;
   font-weight: 800;
+  line-height: 1.35;
+}
+
+.card-distance {
+  color: var(--focus);
+  font-size: 12px;
+  font-weight: 850;
 }
 
 .card-state {
@@ -490,9 +504,21 @@ input:focus-visible,
 }
 
 .popup-address,
-.popup-phone {
+.popup-phone,
+.popup-distance,
+.popup-detail {
   color: var(--muted);
   font-size: 13px;
+}
+
+.popup-distance {
+  margin-top: 4px;
+  color: var(--focus);
+  font-weight: 800;
+}
+
+.popup-detail {
+  margin: -4px 0 8px;
 }
 
 .popup-link {
@@ -561,41 +587,104 @@ input:focus-visible,
 
 @media (max-width: 900px) {
   body {
-    overflow-x: hidden;
-    overflow-y: auto;
+    overflow: hidden;
   }
 
   .app {
-    grid-template-columns: 1fr;
-    height: auto;
+    display: block;
+    height: 100vh;
+    height: 100dvh;
     width: 100%;
     max-width: 100%;
   }
 
   aside {
+    position: fixed;
+    right: 0;
+    bottom: 0;
+    left: 0;
     width: 100%;
     max-width: 100%;
-    min-height: 0;
-    overflow: visible;
+    max-height: min(78vh, 720px);
+    max-height: min(78dvh, 720px);
+    padding: 0 14px 14px;
+    overflow: auto;
     border-right: 0;
+    border-bottom: 0;
+    border-radius: 18px 18px 0 0;
+    box-shadow: 0 -18px 36px rgba(15, 23, 42, 0.18);
+    transform: translateY(0);
+    transition: transform 0.22s ease;
+    will-change: transform;
+  }
+
+  body.sheet-collapsed aside {
+    transform: translateY(calc(100% - 58px));
+  }
+
+  .mobile-sheet-bar {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    min-height: 58px;
+    margin: 0 -14px 10px;
+    padding: 8px 14px;
     border-bottom: 1px solid var(--line);
-    box-shadow: none;
+    background: rgba(255, 255, 255, 0.96);
+    backdrop-filter: blur(12px);
+    cursor: pointer;
+  }
+
+  .mobile-sheet-bar strong {
+    min-width: 0;
+    overflow: hidden;
+    font-size: 14px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mobile-sheet-bar button {
+    min-height: 36px;
+    padding: 8px 10px;
+  }
+
+  .sheet-grip {
+    display: block;
+    width: 32px;
+    height: 4px;
+    border-radius: 999px;
+    background: #cbd5e1;
   }
 
   .results {
-    max-height: 300px;
+    max-height: clamp(220px, 34vh, 360px);
+    max-height: clamp(220px, 34dvh, 360px);
     flex: 0 0 auto;
   }
 
   #map {
-    height: 58vh;
-    min-height: 420px;
+    position: fixed;
+    inset: 0;
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
   }
 }
 
 @media (max-width: 640px) {
   aside {
-    padding: 14px 12px;
+    padding: 0 12px 12px;
+  }
+
+  .mobile-sheet-bar {
+    margin-right: -12px;
+    margin-left: -12px;
+    padding-right: 12px;
+    padding-left: 12px;
   }
 
   .brand {

@@ -46,6 +46,32 @@ create table if not exists public.pub_claim_votes (
 create index if not exists pub_claim_votes_pub_id_idx
   on public.pub_claim_votes (pub_id);
 
+create or replace function public.pub_claim_votes_reject_self_vote()
+returns trigger
+language plpgsql
+as $$
+begin
+  if exists (
+    select 1
+    from public.pub_claims claim
+    where claim.pub_id = new.pub_id
+      and claim.player_id = new.voter_id
+  ) then
+    raise exception 'A player cannot vote on their own claim';
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists pub_claim_votes_reject_self_vote_trigger
+  on public.pub_claim_votes;
+
+create trigger pub_claim_votes_reject_self_vote_trigger
+  before insert or update on public.pub_claim_votes
+  for each row
+  execute function public.pub_claim_votes_reject_self_vote();
+
 alter table public.pub_claim_votes enable row level security;
 
 drop policy if exists "pub_claim_votes_select_public" on public.pub_claim_votes;
@@ -90,8 +116,5 @@ create policy "pub_claim_votes_update_public"
     )
   );
 
-create policy "pub_claim_votes_delete_public"
-  on public.pub_claim_votes
-  for delete
-  to anon
-  using (true);
+-- Nessuna policy delete anon per i voti: vengono rimossi solo via cascade
+-- quando una spunta viene cancellata.

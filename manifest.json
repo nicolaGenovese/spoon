@@ -1,0 +1,20 @@
+{
+  "name": "Wetherspoon Pub Race",
+  "short_name": "Pub Race",
+  "description": "Mappa condivisa per segnare e validare visite ai pub Wetherspoon.",
+  "lang": "it",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f4f6f8",
+  "theme_color": "#7c1d1d",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

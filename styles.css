@@ -611,9 +611,17 @@ input:focus-visible,
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .result-summary,
+  .panel-heading {
+    align-items: flex-start;
+  }
+
+  .result-summary {
+    flex: 0 0 auto;
+    padding-top: 1px;
+  }
+
   .filter-count {
-    display: none;
+    min-width: 32px;
   }
 
   .card-top {

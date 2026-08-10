@@ -355,6 +355,9 @@ function getVoteSummary(pubId) {
     approvals,
     rejections,
     pending,
+    // numero di giocatori che possono votare (esclude chi ha segnato la spunta)
+    eligibleVotersCount: eligibleVoters.length,
+    // mantenuto per compatibilità con la logica esistente di annullamento
     requiredRejections: eligibleVoters.length
   };
 }
@@ -367,7 +370,9 @@ function playerNamesText(players) {
 }
 
 function isClaimValidated(pubId) {
-  return getVoteSummary(pubId).approvals.length > 0;
+  const summary = getVoteSummary(pubId);
+  // Una visita è considerata validata solo quando TUTTI gli altri giocatori hanno approvato
+  return summary.eligibleVotersCount > 0 && summary.approvals.length === summary.eligibleVotersCount;
 }
 
 function shouldCancelClaim(pubId) {
@@ -635,12 +640,16 @@ async function voteOnClaim(pubId, voterId, vote) {
   }
 
   filterPubs({ fit: false });
-  setStatus(
-    vote === "approve"
-      ? "Visita validata da " + voter.name + "."
-      : "Visita rifiutata da " + voter.name + ".",
-    vote === "approve" ? "good" : "bad"
-  );
+  // Mostra messaggi diversi se la validazione è completa o parziale
+  if (vote === "approve") {
+    if (isClaimValidated(key)) {
+      setStatus("Visita validata: " + pub.name + ".", "good");
+    } else {
+      setStatus("Validazione registrata da " + voter.name + ".", "good");
+    }
+  } else {
+    setStatus("Visita rifiutata da " + voter.name + ".", "bad");
+  }
   focusPub(key);
 }
 
@@ -650,9 +659,18 @@ function validationStateHTML(pub) {
   const rejections = playerNamesText(summary.rejections);
   const pending = playerNamesText(summary.pending);
 
-  if (summary.approvals.length) {
+  // Se tutte le approvazioni sono presenti, mostra lo stato "Validato".
+  if (isClaimValidated(pub.id)) {
     return [
       '<div class="popup-state claimed" style="' + claimStyleVars(summary.approvals[0]) + '">Validato da ' + escapeHTML(approvals) + '</div>',
+      pending ? '<div class="popup-detail">Ancora senza voto: ' + escapeHTML(pending) + '</div>' : ""
+    ].join("");
+  }
+
+  // Se ci sono approvazioni ma non complete, segnala come parziale
+  if (summary.approvals.length) {
+    return [
+      '<div class="popup-state pending">Parzialmente validato da ' + escapeHTML(approvals) + '</div>',
       pending ? '<div class="popup-detail">Ancora senza voto: ' + escapeHTML(pending) + '</div>' : ""
     ].join("");
   }

@@ -375,6 +375,11 @@ function isClaimValidated(pubId) {
   return summary.eligibleVotersCount > 0 && summary.approvals.length === summary.eligibleVotersCount;
 }
 
+function approvalsNeeded(pubId) {
+  const s = getVoteSummary(pubId);
+  return Math.max(0, (s.eligibleVotersCount || 0) - (s.approvals ? s.approvals.length : 0));
+}
+
 function shouldCancelClaim(pubId) {
   const summary = getVoteSummary(pubId);
   return summary.requiredRejections > 0 && summary.rejections.length >= summary.requiredRejections;
@@ -737,6 +742,8 @@ function claimControlsHTML(pub) {
     '</div>',
     validationStateHTML(pub),
     voteControlsHTML(pub, activePlayer, claimedBy),
+    // Suggerimento UX: mostra quante approvazioni mancano (se non validato)
+    (isClaimValidated(pub.id) ? '' : ('<div class="popup-detail">Serve l\'approvazione di ' + approvalsNeeded(pub.id) + ' giocatori per validare.</div>')),
     '</div>'
   ].join("");
 }
@@ -1038,15 +1045,21 @@ function resultStateHTML(pub, claimedBy) {
   if (!claimedBy) return '<div class="card-state">Libero</div>';
 
   const summary = getVoteSummary(pub.id);
+  const total = summary.eligibleVotersCount || summary.requiredRejections || 0;
+
+  if (isClaimValidated(pub.id)) {
+    return '<div class="card-state claimed" style="' + claimStyleVars(claimedBy) + '">Validato</div>';
+  }
+
   if (summary.approvals.length) {
-    return '<div class="card-state claimed" style="' + claimStyleVars(claimedBy) + '">Validato ' + summary.approvals.length + '/' + summary.requiredRejections + '</div>';
+    return '<div class="card-state partial" style="' + claimStyleVars(claimedBy) + '">Parziale ' + summary.approvals.length + '/' + total + '</div>';
   }
 
   if (summary.rejections.length) {
-    return '<div class="card-state rejected">Contestato ' + summary.rejections.length + '/' + summary.requiredRejections + '</div>';
+    return '<div class="card-state rejected">Contestato ' + summary.rejections.length + '/' + total + '</div>';
   }
 
-  return '<div class="card-state pending">Attesa 0/' + summary.requiredRejections + '</div>';
+  return '<div class="card-state pending">Attesa 0/' + total + '</div>';
 }
 
 function resultOwnerHTML(pub, claimedBy) {
@@ -1056,8 +1069,12 @@ function resultOwnerHTML(pub, claimedBy) {
   const rejections = playerNamesText(summary.rejections);
   let text = "Segnato da " + claimedBy.name;
 
-  if (summary.approvals.length) {
-    text = "Validato da " + approvals + " per " + claimedBy.name;
+  if (isClaimValidated(pub.id)) {
+    text = "Validato per " + claimedBy.name + (approvals ? " da " + approvals : "");
+  } else if (summary.approvals.length) {
+    const needed = approvalsNeeded(pub.id);
+    text = "Parzialmente validato da " + approvals + " per " + claimedBy.name;
+    if (needed > 0) text += ". Mancano " + needed + (needed === 1 ? " approvazione" : " approvazioni");
   } else if (summary.rejections.length) {
     text = "Contestato da " + rejections + " per " + claimedBy.name;
   }

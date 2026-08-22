@@ -36,9 +36,15 @@ const CLAIM_VOTES_STORAGE_KEY = "wetherspoonPubRace.claimVotes.api.v1";
 const ACTIVE_PLAYER_STORAGE_KEY = "wetherspoonPubRace.activePlayer.v1";
 const ACTIVE_FILTER_STORAGE_KEY = "wetherspoonPubRace.activeFilter.v1";
 const PUBS_CACHE_STORAGE_KEY = "wetherspoonPubRace.pubs.cache.v1";
+const THEME_STORAGE_KEY = "wetherspoonPubRace.theme.v1";
+const SYNC_QUEUE_STORAGE_KEY = "wetherspoonPubRace.syncQueue.v1";
+const PIN_STORAGE_PREFIX = "wetherspoonPubRace.playerPin.";
 
 /** @type {number} Cache expiration time in milliseconds (24 hours) */
 const PUBS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** @type {number} Geofencing threshold in meters for physical check-in */
+const GEOFENCE_RADIUS_METERS = 200;
 
 /**
  * @typedef {Object} Player
@@ -88,11 +94,12 @@ const map = L.map(mapElement, {
   updateWhenIdle: true
 }).setView([54.5, -3.2], 6);
 
-/**
- * OpenStreetMap raster tile layer.
- * Tiles are rendered independently from pub data loaded via the JDW REST API.
- */
-L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+/** Tile Layer URLs for Light and Dark modes */
+const TILE_URL_LIGHT = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
+const TILE_URL_DARK = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
+
+/** @type {L.TileLayer} Active tile layer instance */
+const baseTileLayer = L.tileLayer(TILE_URL_LIGHT, {
   maxZoom: 19,
   keepBuffer: 5,
   updateWhenIdle: true,
@@ -100,11 +107,22 @@ L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
   attribution: "&copy; OpenStreetMap contributors"
 }).addTo(map);
 
-/** @type {L.LayerGroup} Layer group containing all pub circle markers */
-const markersLayer = L.layerGroup().addTo(map);
+/**
+ * Custom MarkerClusterGroup configured with SVG Donut Chart cluster icons.
+ */
+const markersLayer = L.markerClusterGroup ? L.markerClusterGroup({
+  maxClusterRadius: 45,
+  spiderfyOnMaxZoom: true,
+  showCoverageOnHover: false,
+  zoomToBoundsOnClick: true,
+  iconCreateFunction: createClusterIcon
+}).addTo(map) : L.layerGroup().addTo(map);
 
 /** @type {L.LayerGroup} Layer group displaying the user's current GPS location and accuracy circle */
 const userLocationLayer = L.layerGroup().addTo(map);
+
+/** @type {L.LayerGroup} Layer group displaying the active Pub Crawl route polyline and step markers */
+const crawlRouteLayer = L.layerGroup().addTo(map);
 
 /** @type {number} Mean radius of Earth in meters for Haversine distance calculations */
 const EARTH_RADIUS_METERS = 6371000;
@@ -152,14 +170,23 @@ let claims = loadClaims();
 /** @type {Object<string, Object<string, string>>} Dictionary mapping pub ID -> { voterId: 'approve'|'reject' } */
 let claimVotes = loadClaimVotes();
 
+/** @type {Array<Object>} Queue of offline mutations pending synchronization with Supabase */
+let syncQueue = loadSyncQueue();
+
 /** @type {string} Currently selected active player ID */
 let activePlayerId = loadActivePlayerId();
 
 /** @type {string} Currently active category filter ID */
 let activeFilter = loadActiveFilter();
 
+/** @type {string} Current color theme ('light' | 'dark') */
+let currentTheme = loadTheme();
+
 /** @type {Object|null} Cached Supabase client instance */
 let cloudClient = null;
+
+/** @type {Object|null} Realtime channel subscription reference */
+let realtimeChannel = null;
 
 /** @type {string} Currently highlighted pub ID */
 let selectedPubId = "";
@@ -175,6 +202,15 @@ let lastUserCoords = null;
 
 /** @type {Map<string, L.CircleMarker>} Map of Leaflet circle markers indexed by pub ID */
 const markerById = new Map();
+
+/** @type {Array<Object>|null} Active calculated pub crawl itinerary */
+let activeCrawlRoute = null;
+
+/** Callback for pending PIN verification */
+let pendingPinCallback = null;
+
+/** Callback for pending confirmation modal */
+let pendingConfirmCallback = null;
 
 /* ==========================================================================
    4. DOM Elements Cache
@@ -193,9 +229,51 @@ const els = {
   nearMeBtn: document.getElementById("nearMeBtn"),
   clearBtn: document.getElementById("clearBtn"),
   refreshDataBtn: document.getElementById("refreshDataBtn"),
+  syncQueueBtn: document.getElementById("syncQueueBtn"),
   statusDot: document.getElementById("statusDot"),
-  statusText: document.getElementById("statusText")
+  statusText: document.getElementById("statusText"),
+  // Toolbar Buttons
+  statsBtn: document.getElementById("statsBtn"),
+  crawlBtn: document.getElementById("crawlBtn"),
+  exportBtn: document.getElementById("exportBtn"),
+  themeToggleBtn: document.getElementById("themeToggleBtn"),
+  pinLockBtn: document.getElementById("pinLockBtn"),
+  // Toast & Modals
+  toastContainer: document.getElementById("toastContainer"),
+  statsModal: document.getElementById("statsModal"),
+  crawlModal: document.getElementById("crawlModal"),
+  exportModal: document.getElementById("exportModal"),
+  pinModal: document.getElementById("pinModal"),
+  confirmModal: document.getElementById("confirmModal"),
+  // Stats Modal Elements
+  unlockedBadgesCount: document.getElementById("unlockedBadgesCount"),
+  leaderboardTabContent: document.getElementById("leaderboardTabContent"),
+  badgesTabContent: document.getElementById("badgesTabContent"),
+  regionsTabContent: document.getElementById("regionsTabContent"),
+  // Crawl Elements
+  crawlPubCount: document.getElementById("crawlPubCount"),
+  crawlUnvisitedOnly: document.getElementById("crawlUnvisitedOnly"),
+  generateCrawlBtn: document.getElementById("generateCrawlBtn"),
+  clearCrawlBtn: document.getElementById("clearCrawlBtn"),
+  crawlResults: document.getElementById("crawlResults"),
+  // Export Elements
+  exportGeoJsonBtn: document.getElementById("exportGeoJsonBtn"),
+  exportCsvBtn: document.getElementById("exportCsvBtn"),
+  shareCanvas: document.getElementById("shareCanvas"),
+  downloadShareCardBtn: document.getElementById("downloadShareCardBtn"),
+  // PIN Elements
+  pinInputField: document.getElementById("pinInputField"),
+  pinPromptText: document.getElementById("pinPromptText"),
+  pinSubmitBtn: document.getElementById("pinSubmitBtn"),
+  pinCancelBtn: document.getElementById("pinCancelBtn"),
+  pinResetBtn: document.getElementById("pinResetBtn"),
+  // Confirm Elements
+  confirmModalText: document.getElementById("confirmModalText"),
+  confirmOkBtn: document.getElementById("confirmOkBtn"),
+  confirmCancelBtn: document.getElementById("confirmCancelBtn")
 };
+
+
 
 /* ==========================================================================
    5. Layout, Resizing & Mobile Bottom-Sheet Handlers
@@ -296,8 +374,357 @@ function setStatus(message, type = "") {
 
 
 /* ==========================================================================
+   5.1 UI Audio, Haptic & Toast Notification Engine
+   ========================================================================== */
+
+/**
+ * Procedurally synthesizes a crystal glass clink / chime sound using Web Audio API.
+ * Requires no external audio files and complies with browser audio contexts.
+ */
+function playGlassClinkSound() {
+  try {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) return;
+    const ctx = new AudioContextClass();
+    const now = ctx.currentTime;
+
+    // High crystal harmonic chime
+    const osc1 = ctx.createOscillator();
+    const gain1 = ctx.createGain();
+    osc1.type = "sine";
+    osc1.frequency.setValueAtTime(2400, now);
+    osc1.frequency.exponentialRampToValueAtTime(1800, now + 0.35);
+    gain1.gain.setValueAtTime(0.3, now);
+    gain1.gain.exponentialRampToValueAtTime(0.0001, now + 0.35);
+    osc1.connect(gain1);
+    gain1.connect(ctx.destination);
+    osc1.start(now);
+    osc1.stop(now + 0.36);
+
+    // Subtle second resonance
+    const osc2 = ctx.createOscillator();
+    const gain2 = ctx.createGain();
+    osc2.type = "triangle";
+    osc2.frequency.setValueAtTime(3200, now);
+    gain2.gain.setValueAtTime(0.15, now);
+    gain2.gain.exponentialRampToValueAtTime(0.0001, now + 0.25);
+    osc2.connect(gain2);
+    gain2.connect(ctx.destination);
+    osc2.start(now);
+    osc2.stop(now + 0.26);
+  } catch (e) {
+    // Gracefully ignore audio autoplay policy blocks before first user interaction
+  }
+}
+
+/**
+ * Triggers mobile device haptic vibration feedback when supported.
+ * @param {number[]} [pattern=[30, 40, 30]] - Vibration pulse array
+ */
+function triggerHaptic(pattern = [30, 40, 30]) {
+  if ("vibrate" in navigator) {
+    try {
+      navigator.vibrate(pattern);
+    } catch (e) {}
+  }
+}
+
+/**
+ * Displays an animated toast notification at the top-right of the viewport.
+ * @param {string} message - Toast text
+ * @param {'good'|'bad'|'badge'|''} [type=""] - Visual style type
+ * @param {string} [icon="🍺"] - Leading emoji or icon
+ */
+function showToast(message, type = "", icon = "🍺") {
+  if (!els.toastContainer) return;
+  const toast = document.createElement("div");
+  const typeClass = type ? `toast-${type}` : "";
+  toast.className = `toast ${typeClass}`.trim();
+  toast.innerHTML = `<span class="toast-icon">${escapeHTML(icon)}</span><span class="toast-text">${escapeHTML(message)}</span>`;
+  els.toastContainer.appendChild(toast);
+
+  if (type === "good" || type === "badge") {
+    playGlassClinkSound();
+    triggerHaptic([40, 50, 40]);
+  }
+
+  setTimeout(() => {
+    toast.style.opacity = "0";
+    toast.style.transform = "translateY(-10px) scale(0.9)";
+    setTimeout(() => {
+      if (toast.parentNode) toast.parentNode.removeChild(toast);
+    }, 250);
+  }, 4200);
+}
+
+/* ==========================================================================
+   5.2 Theme & Marker Clustering Engine
+   ========================================================================== */
+
+/**
+ * Loads the active color theme from localStorage or system preference.
+ * @returns {'light'|'dark'} Active theme
+ */
+function loadTheme() {
+  const stored = localStorage.getItem(THEME_STORAGE_KEY);
+  if (stored === "dark" || stored === "light") return stored;
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+/**
+ * Saves current theme to localStorage.
+ */
+function saveTheme() {
+  localStorage.setItem(THEME_STORAGE_KEY, currentTheme);
+}
+
+/**
+ * Applies the active color theme classes and switches map tile layers.
+ */
+function applyTheme() {
+  const isDark = currentTheme === "dark";
+  document.body.classList.toggle("dark-mode", isDark);
+  if (els.themeToggleBtn) {
+    els.themeToggleBtn.textContent = isDark ? "☀️" : "🌙";
+    els.themeToggleBtn.title = isDark ? "Passa al tema Chiaro" : "Passa al tema Scuro";
+  }
+  if (baseTileLayer) {
+    baseTileLayer.setUrl(isDark ? TILE_URL_DARK : TILE_URL_LIGHT);
+  }
+}
+
+/**
+ * Toggles between light and dark theme modes.
+ */
+function toggleTheme() {
+  currentTheme = currentTheme === "dark" ? "light" : "dark";
+  saveTheme();
+  applyTheme();
+}
+
+/**
+ * Builds custom SVG Donut Chart cluster icons for Leaflet.markercluster.
+ * Displays player proportion slices (Daniel: red, Stefano: blue, Nicola: green, Unclaimed: slate).
+ * @param {Object} cluster - Leaflet cluster instance
+ * @returns {L.DivIcon} Custom div icon
+ */
+function createClusterIcon(cluster) {
+  const markers = cluster.getAllChildMarkers();
+  const total = markers.length;
+
+  const counts = { daniel: 0, stefano: 0, nicola: 0, free: 0 };
+  markers.forEach(marker => {
+    const pub = marker.__pubData;
+    const player = pub ? getClaimPlayer(pub.id) : null;
+    if (player && counts[player.id] !== undefined) {
+      counts[player.id]++;
+    } else {
+      counts.free++;
+    }
+  });
+
+  const claimedCount = counts.daniel + counts.stefano + counts.nicola;
+
+  if (claimedCount === 0) {
+    return L.divIcon({
+      html: '<div class="pub-cluster-wrap"><div class="pub-cluster-count" style="background:#334155;color:#ffffff;border:2px solid #ffffff;">' + total + '</div></div>',
+      className: "pub-cluster-div",
+      iconSize: [44, 44]
+    });
+  }
+
+  const circumference = 100.53; // 2 * PI * 16
+  let offset = 0;
+  const segments = [];
+
+  const addSegment = (count, color) => {
+    if (count <= 0) return;
+    const fraction = count / total;
+    const dashLength = fraction * circumference;
+    const strokeDasharray = `${dashLength.toFixed(2)} ${(circumference - dashLength).toFixed(2)}`;
+    const strokeDashoffset = (-offset).toFixed(2);
+    offset += dashLength;
+    segments.push(
+      `<circle cx="22" cy="22" r="16" fill="transparent" stroke="${color}" stroke-width="5" stroke-dasharray="${strokeDasharray}" stroke-dashoffset="${strokeDashoffset}" />`
+    );
+  };
+
+  addSegment(counts.daniel, "#991b1b");
+  addSegment(counts.stefano, "#2563eb");
+  addSegment(counts.nicola, "#15803d");
+  addSegment(counts.free, "#475569");
+
+  const svgHTML = `<svg class="pub-cluster-svg" viewBox="0 0 44 44">${segments.join("")}</svg>`;
+  const innerHTML = `<div class="pub-cluster-wrap">${svgHTML}<div class="pub-cluster-count">${total}</div></div>`;
+
+  return L.divIcon({
+    html: innerHTML,
+    className: "pub-cluster-div",
+    iconSize: [44, 44]
+  });
+}
+
+/* ==========================================================================
    6. Cloud Synchronization & Local Storage Layer (Supabase & LocalStorage)
    ========================================================================== */
+
+/**
+ * Loads the offline mutation sync queue from localStorage.
+ * @returns {Array<Object>} Mutation queue
+ */
+function loadSyncQueue() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(SYNC_QUEUE_STORAGE_KEY) || "[]");
+    return Array.isArray(stored) ? stored : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+/**
+ * Saves the mutation sync queue to localStorage and updates UI badge.
+ */
+function saveSyncQueue() {
+  localStorage.setItem(SYNC_QUEUE_STORAGE_KEY, JSON.stringify(syncQueue));
+  updateSyncQueueButton();
+}
+
+/**
+ * Updates the visibility and badge count of the offline sync button in the UI.
+ */
+function updateSyncQueueButton() {
+  if (!els.syncQueueBtn) return;
+  if (syncQueue.length > 0) {
+    els.syncQueueBtn.style.display = "inline-block";
+    els.syncQueueBtn.textContent = `Sincronizza (${syncQueue.length} offline)`;
+  } else {
+    els.syncQueueBtn.style.display = "none";
+  }
+}
+
+/**
+ * Enqueues a failed mutation for automatic background synchronization.
+ * @param {Object} mutation - Action descriptor
+ */
+function queueOfflineMutation(mutation) {
+  syncQueue.push(mutation);
+  saveSyncQueue();
+  showToast(`Azione salvata offline (${syncQueue.length} in attesa)`, "bad", "📶");
+}
+
+/**
+ * Replays all queued mutations to Supabase upon network reconnection.
+ */
+async function processOfflineSyncQueue() {
+  if (!syncQueue.length || !isCloudConfigured() || !navigator.onLine) return;
+  const queueToProcess = [...syncQueue];
+  syncQueue = [];
+  saveSyncQueue();
+
+  showToast(`Sincronizzazione di ${queueToProcess.length} azioni offline...`, "", "🔄");
+  let succeeded = 0;
+  for (const item of queueToProcess) {
+    let ok = false;
+    if (item.type === "claim") {
+      ok = await insertCloudClaim(item.pubId, item.playerId, true);
+    } else if (item.type === "unclaim") {
+      ok = await deleteCloudClaim(item.pubId, item.playerId, true);
+    } else if (item.type === "vote") {
+      ok = await upsertCloudVote(item.pubId, item.voterId, item.vote, true);
+    }
+    if (ok) succeeded++;
+  }
+
+  await loadCloudClaims();
+  filterPubs({ fit: false });
+  showToast(`Sincronizzazione completata: ${succeeded}/${queueToProcess.length} salvate.`, "good", "✅");
+}
+
+/**
+ * Sets up Supabase Realtime channel subscriptions on tables pub_claims and pub_claim_votes.
+ */
+function setupSupabaseRealtime() {
+  const client = getCloudClient();
+  if (!client || realtimeChannel) return;
+
+  try {
+    realtimeChannel = client
+      .channel("public:pub_race_realtime")
+      .on("postgres_changes", { event: "*", schema: "public", table: CLOUD_TABLE }, payload => {
+        handleRealtimeClaimChange(payload);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: CLOUD_VOTES_TABLE }, payload => {
+        handleRealtimeVoteChange(payload);
+      })
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          console.log("Supabase Realtime connected");
+        }
+      });
+  } catch (err) {
+    console.warn("Realtime subscription failed", err);
+  }
+}
+
+/**
+ * Handles incoming realtime claim change events from peer players.
+ * @param {Object} payload - Realtime change payload
+ */
+function handleRealtimeClaimChange(payload) {
+  const { eventType, new: newRow, old: oldRow } = payload;
+  if (eventType === "INSERT" || eventType === "UPDATE") {
+    if (newRow && newRow.pub_id && PLAYER_BY_ID.has(newRow.player_id)) {
+      claims[String(newRow.pub_id)] = newRow.player_id;
+      const player = getPlayer(newRow.player_id);
+      const pub = pubs.find(p => p.id === String(newRow.pub_id));
+      const pubName = pub ? pub.name : "un pub";
+      if (player && player.id !== activePlayerId) {
+        showToast(`${player.name} ha segnato ${pubName}!`, "good", "🍻");
+      }
+    }
+  } else if (eventType === "DELETE") {
+    if (oldRow && oldRow.pub_id) {
+      delete claims[String(oldRow.pub_id)];
+      delete claimVotes[String(oldRow.pub_id)];
+    }
+  }
+  saveClaims();
+  saveClaimVotes();
+  render();
+}
+
+/**
+ * Handles incoming realtime peer validation votes from opponents.
+ * @param {Object} payload - Realtime change payload
+ */
+function handleRealtimeVoteChange(payload) {
+  const { new: newRow } = payload;
+  if (newRow && newRow.pub_id && newRow.voter_id && newRow.vote) {
+    const pubId = String(newRow.pub_id);
+    claimVotes[pubId] = claimVotes[pubId] || {};
+    claimVotes[pubId][newRow.voter_id] = newRow.vote;
+    saveClaimVotes();
+
+    const voter = getPlayer(newRow.voter_id);
+    const pub = pubs.find(p => p.id === pubId);
+    const pubName = pub ? pub.name : "un pub";
+    if (voter && voter.id !== activePlayerId) {
+      if (newRow.vote === "approve") {
+        showToast(`${voter.name} ha validato ${pubName}!`, "good", "👍");
+      } else {
+        showToast(`${voter.name} ha rifiutato ${pubName}!`, "bad", "👎");
+      }
+    }
+
+    if (shouldCancelClaim(pubId)) {
+      delete claims[pubId];
+      delete claimVotes[pubId];
+      saveClaims();
+      saveClaimVotes();
+    }
+  }
+  render();
+}
 
 /**
  * Initializes and returns the Supabase JavaScript client singleton.
@@ -425,46 +852,60 @@ async function loadCloudClaims() {
  * Inserts a new pub visit claim into the Supabase database.
  * @param {string|number} pubId - Unique ID of the pub
  * @param {string} playerId - Player ID making the claim
+ * @param {boolean} [isReplay=false] - Whether this is a replay from offline queue
  * @returns {Promise<boolean>} True if inserted successfully, false on failure
  */
-async function insertCloudClaim(pubId, playerId) {
+async function insertCloudClaim(pubId, playerId, isReplay = false) {
   const client = getCloudClient();
   if (!client) return true;
 
-  const { error } = await client
-    .from(CLOUD_TABLE)
-    .insert({ pub_id: String(pubId), player_id: playerId });
+  try {
+    const { error } = await client
+      .from(CLOUD_TABLE)
+      .insert({ pub_id: String(pubId), player_id: playerId });
 
-  if (error) {
-    console.warn("Cloud claim could not be saved", error);
+    if (error) {
+      console.warn("Cloud claim could not be saved", error);
+      if (!isReplay) queueOfflineMutation({ type: "claim", pubId, playerId });
+      return false;
+    }
+
+    return true;
+  } catch (err) {
+    if (!isReplay) queueOfflineMutation({ type: "claim", pubId, playerId });
     return false;
   }
-
-  return true;
 }
 
 /**
  * Removes a pub visit claim from the Supabase database (cascades to votes).
  * @param {string|number} pubId - Unique ID of the pub
  * @param {string} playerId - Player ID owning the claim
+ * @param {boolean} [isReplay=false] - Whether this is a replay from offline queue
  * @returns {Promise<boolean>} True if deleted successfully, false on failure
  */
-async function deleteCloudClaim(pubId, playerId) {
+async function deleteCloudClaim(pubId, playerId, isReplay = false) {
   const client = getCloudClient();
   if (!client) return true;
 
-  const { error } = await client
-    .from(CLOUD_TABLE)
-    .delete()
-    .eq("pub_id", String(pubId))
-    .eq("player_id", playerId);
+  try {
+    const { error } = await client
+      .from(CLOUD_TABLE)
+      .delete()
+      .eq("pub_id", String(pubId))
+      .eq("player_id", playerId);
 
-  if (error) {
-    console.warn("Cloud claim could not be deleted", error);
+    if (error) {
+      console.warn("Cloud claim could not be deleted", error);
+      if (!isReplay) queueOfflineMutation({ type: "unclaim", pubId, playerId });
+      return false;
+    }
+
+    return true;
+  } catch (err) {
+    if (!isReplay) queueOfflineMutation({ type: "unclaim", pubId, playerId });
     return false;
   }
-
-  return true;
 }
 
 /**
@@ -472,26 +913,34 @@ async function deleteCloudClaim(pubId, playerId) {
  * @param {string|number} pubId - Unique ID of the claimed pub
  * @param {string} voterId - Player ID casting the vote
  * @param {'approve'|'reject'} vote - Vote choice
+ * @param {boolean} [isReplay=false] - Whether this is a replay from offline queue
  * @returns {Promise<boolean>} True if saved successfully, false on failure
  */
-async function upsertCloudVote(pubId, voterId, vote) {
+async function upsertCloudVote(pubId, voterId, vote, isReplay = false) {
   const client = getCloudClient();
   if (!client) return true;
 
-  const { error } = await client
-    .from(CLOUD_VOTES_TABLE)
-    .upsert(
-      { pub_id: String(pubId), voter_id: voterId, vote },
-      { onConflict: "pub_id,voter_id" }
-    );
+  try {
+    const { error } = await client
+      .from(CLOUD_VOTES_TABLE)
+      .upsert(
+        { pub_id: String(pubId), voter_id: voterId, vote },
+        { onConflict: "pub_id,voter_id" }
+      );
 
-  if (error) {
-    console.warn("Cloud vote could not be saved", error);
+    if (error) {
+      console.warn("Cloud vote could not be saved", error);
+      if (!isReplay) queueOfflineMutation({ type: "vote", pubId, voterId, vote });
+      return false;
+    }
+
+    return true;
+  } catch (err) {
+    if (!isReplay) queueOfflineMutation({ type: "vote", pubId, voterId, vote });
     return false;
   }
-
-  return true;
 }
+
 
 /* ==========================================================================
    7. Player, Filter & Game State Getters
@@ -851,8 +1300,29 @@ function setActivePlayer(playerId) {
   map.closePopup();
   filterPubs({ fit: false });
   setStatus("Giocatore attivo: " + getActivePlayer().name + ".", "good");
+  showToast(`Giocatore attivo: ${getActivePlayer().name}`, "good", "👤");
 }
 
+/**
+ * Handles player selection, prompting for PIN if profile is secured.
+ * @param {string} playerId - Target player ID
+ */
+function selectPlayer(playerId) {
+  if (!PLAYER_BY_ID.has(playerId)) return;
+  if (playerId === activePlayerId) return;
+
+  if (isPlayerPinLocked(playerId)) {
+    promptPlayerPin(playerId, valid => {
+      if (valid) {
+        setActivePlayer(playerId);
+      } else {
+        showToast("PIN errato. Accesso al profilo negato.", "bad", "🔒");
+      }
+    });
+  } else {
+    setActivePlayer(playerId);
+  }
+}
 
 /* ==========================================================================
    11. Map Marker Styling & Game Actions
@@ -878,12 +1348,12 @@ function markerStyleFor(pub) {
 }
 
 /**
- * Claims a pub visit for a given player.
- * Enforces single-owner claiming and synchronizes with Supabase / localStorage.
+ * Claims a pub visit for a given player with GPS proximity geofencing.
  * @param {string|number} pubId - Unique ID of the pub
  * @param {string} playerId - Player ID making the claim
+ * @param {boolean} [bypassGeofence=false] - Whether manual confirmation was already granted
  */
-async function claimPub(pubId, playerId) {
+async function claimPub(pubId, playerId, bypassGeofence = false) {
   const key = String(pubId);
   const pub = pubs.find(item => item.id === key);
   const player = getPlayer(playerId);
@@ -896,13 +1366,27 @@ async function claimPub(pubId, playerId) {
     return;
   }
 
+  // Physical Presence Verification (Geofencing at 200m)
+  if (!bypassGeofence && lastUserCoords) {
+    const distance = distanceFromUser(pub);
+    if (Number.isFinite(distance) && distance > GEOFENCE_RADIUS_METERS) {
+      pendingConfirmCallback = () => {
+        closeModal(els.confirmModal);
+        claimPub(pubId, playerId, true);
+      };
+      els.confirmModalText.innerHTML = `Ti trovi a <strong>${formatDistance(distance)}</strong> da <em>${escapeHTML(pub.name)}</em> (oltre il raggio GPS di ${GEOFENCE_RADIUS_METERS} m).<br><br>Vuoi confermare comunque la spunta manuale?`;
+      openModal(els.confirmModal);
+      return;
+    }
+  }
+
   if (!(await insertCloudClaim(key, player.id))) {
     await loadCloudClaims();
     filterPubs({ fit: false });
     const remotePlayer = getClaimPlayer(key);
     const message = remotePlayer
       ? pub.name + " è già stato visitato da " + remotePlayer.name + "."
-      : "Non riesco a salvare la spunta nel database condiviso.";
+      : "Spunta salvata offline (verrà sincronizzata appena torna la connessione).";
     setStatus(message, "bad");
     focusPub(key);
     return;
@@ -914,6 +1398,7 @@ async function claimPub(pubId, playerId) {
   saveClaimVotes();
   filterPubs({ fit: false });
   setStatus(pub.name + " segnato per " + player.name + ". In attesa di validazione.", "good");
+  showToast(`Spunta registrata per ${player.name}`, "good", "🍻");
   focusPub(key);
 }
 
@@ -936,7 +1421,7 @@ async function unclaimPub(pubId) {
   if (!(await deleteCloudClaim(key, existingPlayer.id))) {
     await loadCloudClaims();
     filterPubs({ fit: false });
-    setStatus("Non riesco a rimuovere la spunta dal database condiviso.", "bad");
+    setStatus("Non riesco a rimuovere la spunta dal database condiviso (in coda offline).", "bad");
     focusPub(key);
     return;
   }
@@ -947,6 +1432,7 @@ async function unclaimPub(pubId) {
   saveClaimVotes();
   filterPubs({ fit: false });
   setStatus("Spunta rimossa da " + pub.name + ".", "good");
+  showToast(`Spunta rimossa da ${pub.name}`, "", "🗑️");
   focusPub(key);
 }
 
@@ -974,7 +1460,7 @@ async function voteOnClaim(pubId, voterId, vote) {
     await loadCloudClaims();
     cleanClaims();
     filterPubs({ fit: false });
-    setStatus("Non riesco a salvare la validazione nel database condiviso.", "bad");
+    setStatus("Validazione salvata nella coda offline.", "bad");
     focusPub(key);
     return;
   }
@@ -984,21 +1470,14 @@ async function voteOnClaim(pubId, voterId, vote) {
   saveClaimVotes();
 
   if (shouldCancelClaim(key)) {
-    if (!(await deleteCloudClaim(key, claimedBy.id))) {
-      await loadCloudClaims();
-      cleanClaims();
-      filterPubs({ fit: false });
-      setStatus("Visita rifiutata, ma non riesco ad annullarla nel database condiviso.", "bad");
-      focusPub(key);
-      return;
-    }
-
+    await deleteCloudClaim(key, claimedBy.id);
     delete claims[key];
     delete claimVotes[key];
     saveClaims();
     saveClaimVotes();
     filterPubs({ fit: false });
     setStatus("Visita annullata: " + pub.name + " è stata rifiutata dagli altri giocatori.", "bad");
+    showToast(`Visita a ${pub.name} annullata (rifiuto unanime)`, "bad", "❌");
     focusPub(key);
     return;
   }
@@ -1007,14 +1486,18 @@ async function voteOnClaim(pubId, voterId, vote) {
   if (vote === "approve") {
     if (isClaimValidated(key)) {
       setStatus("Visita validata: " + pub.name + ".", "good");
+      showToast(`🎉 Visita validata per ${claimedBy.name}!`, "good", "🏆");
     } else {
       setStatus("Validazione registrata da " + voter.name + ".", "good");
+      showToast(`Approvazione registrata da ${voter.name}`, "good", "👍");
     }
   } else {
     setStatus("Visita rifiutata da " + voter.name + ".", "bad");
+    showToast(`Visita contestata da ${voter.name}`, "bad", "👎");
   }
   focusPub(key);
 }
+
 
 /* ==========================================================================
    12. HTML Popup & Card Component Builders
@@ -1446,6 +1929,8 @@ async function loadPubsFromAPI(options = {}) {
     pubs = pubPayload.pubs;
     const cloudLoaded = await loadCloudClaims();
     cleanClaims();
+    setupSupabaseRealtime();
+    processOfflineSyncQueue();
 
     const details = [];
     details.push(
@@ -1486,6 +1971,7 @@ function renderMarkers() {
 
   filteredPubs.forEach(pub => {
     const marker = L.circleMarker([pub.lat, pub.lng], markerStyleFor(pub)).bindPopup(() => popupHTML(pub));
+    marker.__pubData = pub;
     marker.on("popupopen", () => {
       selectedPubId = pub.id;
       renderResults();
@@ -1931,7 +2417,583 @@ async function centerMapFromGPS() {
 }
 
 /* ==========================================================================
-   16. Interactive Focus, String Sanitization & Service Worker Registration
+   16. Modals, PIN Security & Achievements Engine
+   ========================================================================== */
+
+/**
+ * Opens a modal dialog element and prevents body scrolling.
+ * @param {HTMLElement} modalEl - Target modal backdrop element
+ */
+function openModal(modalEl) {
+  if (!modalEl) return;
+  modalEl.removeAttribute("hidden");
+  document.body.style.overflow = "hidden";
+}
+
+/**
+ * Closes a modal dialog element and restores body scrolling.
+ * @param {HTMLElement} modalEl - Target modal backdrop element
+ */
+function closeModal(modalEl) {
+  if (!modalEl) return;
+  modalEl.setAttribute("hidden", "");
+  document.body.style.overflow = "";
+}
+
+/**
+ * Checks whether a player profile has a configured security PIN.
+ * @param {string} playerId - Player ID
+ * @returns {boolean} True if PIN is set
+ */
+function isPlayerPinLocked(playerId) {
+  return Boolean(localStorage.getItem(PIN_STORAGE_PREFIX + playerId));
+}
+
+/**
+ * Retrieves the stored 4-digit PIN for a player.
+ * @param {string} playerId - Player ID
+ * @returns {string} 4-digit PIN string or empty
+ */
+function getPlayerPin(playerId) {
+  return localStorage.getItem(PIN_STORAGE_PREFIX + playerId) || "";
+}
+
+/**
+ * Configures or removes the 4-digit PIN for a player profile.
+ * @param {string} playerId - Player ID
+ * @param {string} pin - 4-digit PIN
+ */
+function setPlayerPin(playerId, pin) {
+  if (!pin) {
+    localStorage.removeItem(PIN_STORAGE_PREFIX + playerId);
+  } else {
+    localStorage.setItem(PIN_STORAGE_PREFIX + playerId, pin);
+  }
+}
+
+let targetPinPlayerId = "";
+
+/**
+ * Prompts user with the PIN security modal dialog.
+ * @param {string} playerId - Target player ID
+ * @param {function(boolean): void} callback - Verification callback
+ */
+function promptPlayerPin(playerId, callback) {
+  const pin = getPlayerPin(playerId);
+  if (!pin) {
+    callback(true);
+    return;
+  }
+  targetPinPlayerId = playerId;
+  pendingPinCallback = callback;
+  els.pinInputField.value = "";
+  els.pinPromptText.textContent = `Inserisci il PIN per sbloccare il profilo di ${getPlayer(playerId).name}:`;
+  openModal(els.pinModal);
+  setTimeout(() => els.pinInputField.focus(), 150);
+}
+
+
+/**
+ * List of unlockable achievements and trophy definitions.
+ */
+const BADGES = [
+  {
+    id: "first_pint",
+    icon: "🍺",
+    title: "Prima Pinta",
+    desc: "Valida il tuo primo pub Wetherspoon nel gioco.",
+    check: (player, stats) => stats.validatedCount >= 1
+  },
+  {
+    id: "hat_trick",
+    icon: "⚡",
+    title: "Hat-Trick",
+    desc: "Valida almeno 3 pub Wetherspoon.",
+    check: (player, stats) => stats.validatedCount >= 3
+  },
+  {
+    id: "ten_club",
+    icon: "🔟",
+    title: "Doppia Cifra",
+    desc: "Valida almeno 10 pub.",
+    check: (player, stats) => stats.validatedCount >= 10
+  },
+  {
+    id: "century_club",
+    icon: "💯",
+    title: "Century Club",
+    desc: "Conquista 100 pub validati in tutto il Regno Unito.",
+    check: (player, stats) => stats.validatedCount >= 100
+  },
+  {
+    id: "airport_spoon",
+    icon: "✈️",
+    title: "Airport & Station Spoon",
+    desc: "Visita un Wetherspoon in un aeroporto o stazione ferroviaria.",
+    check: (player, stats) => {
+      return stats.validatedPubs.some(p => {
+        const text = `${p.name} ${p.street} ${p.locality}`.toLowerCase();
+        return text.includes("airport") || text.includes("station") || text.includes("terminal");
+      });
+    }
+  },
+  {
+    id: "scotland",
+    icon: "🏴󠁧󠁢󠁳󠁣󠁴󠁿",
+    title: "Scottish Voyager",
+    desc: "Visita almeno 3 pub in Scozia.",
+    check: (player, stats) => {
+      return stats.validatedPubs.filter(p => (p.region || "").toLowerCase().includes("scotland") || (p.locality || "").toLowerCase().includes("edinburgh") || (p.locality || "").toLowerCase().includes("glasgow")).length >= 3;
+    }
+  },
+  {
+    id: "wales",
+    icon: "🏴󠁧󠁢󠁷󠁬󠁳󠁿",
+    title: "Welsh Dragon",
+    desc: "Visita almeno 3 pub in Galles.",
+    check: (player, stats) => {
+      return stats.validatedPubs.filter(p => (p.region || "").toLowerCase().includes("wales") || (p.locality || "").toLowerCase().includes("cardiff") || (p.locality || "").toLowerCase().includes("swansea")).length >= 3;
+    }
+  },
+  {
+    id: "london",
+    icon: "🏛️",
+    title: "London Master",
+    desc: "Visita almeno 5 pub nella Greater London.",
+    check: (player, stats) => {
+      return stats.validatedPubs.filter(p => (p.region || "").toLowerCase().includes("london") || (p.locality || "").toLowerCase().includes("london")).length >= 5;
+    }
+  },
+  {
+    id: "chief_inspector",
+    icon: "🧐",
+    title: "Ispettore Capo",
+    desc: "Valida o vota almeno 5 visite degli altri giocatori.",
+    check: (player, stats) => stats.votesCastCount >= 5
+  }
+];
+
+/**
+ * Calculates complete gameplay statistics and breakdown for a player.
+ * @param {string} playerId - Player ID
+ * @returns {Object} Comprehensive statistics
+ */
+function calculatePlayerStats(playerId) {
+  const validatedPubIds = Object.entries(claims)
+    .filter(([pubId, claimedBy]) => claimedBy === playerId && isClaimValidated(pubId))
+    .map(([pubId]) => pubId);
+
+  const pendingPubIds = Object.entries(claims)
+    .filter(([pubId, claimedBy]) => claimedBy === playerId && !isClaimValidated(pubId))
+    .map(([pubId]) => pubId);
+
+  const validatedPubs = pubs.filter(p => validatedPubIds.includes(p.id));
+  const pendingPubs = pubs.filter(p => pendingPubIds.includes(p.id));
+
+  let votesCastCount = 0;
+  Object.entries(claimVotes).forEach(([pubId, votes]) => {
+    if (claims[pubId] && claims[pubId] !== playerId && votes[playerId]) {
+      votesCastCount++;
+    }
+  });
+
+  return {
+    playerId,
+    validatedCount: validatedPubs.length,
+    pendingCount: pendingPubs.length,
+    totalClaims: validatedPubs.length + pendingPubs.length,
+    validatedPubs,
+    pendingPubs,
+    votesCastCount
+  };
+}
+
+/**
+ * Renders the Statistics, Leaderboard, Badges and Region breakdown modal.
+ */
+function renderStatsModal() {
+  const allStats = PLAYERS.map(player => ({
+    player,
+    stats: calculatePlayerStats(player.id)
+  })).sort((a, b) => b.stats.validatedCount - a.stats.validatedCount);
+
+  const totalPubs = pubs.length || 850;
+  const activeStats = calculatePlayerStats(activePlayerId);
+  const activePlayer = getActivePlayer();
+
+  // Leaderboard Tab
+  const medals = ["🥇", "🥈", "🥉"];
+  const podiumHTML = `
+    <div class="podium">
+      ${allStats.map((item, idx) => `
+        <div class="podium-card" style="--podium-color:${item.player.color};">
+          <div class="podium-rank">${medals[idx] || (idx + 1)}</div>
+          <div class="podium-name">${escapeHTML(item.player.name)}</div>
+          <div class="podium-score">${item.stats.validatedCount}</div>
+          <div class="podium-sub">${item.stats.pendingCount} in attesa</div>
+        </div>
+      `).join("")}
+    </div>
+    <div class="stats-progress-section">
+      <div style="display:flex;justify-content:space-between;font-weight:750;font-size:13px;">
+        <span>Progresso Totale Regno Unito</span>
+        <span>${((activeStats.validatedCount / totalPubs) * 100).toFixed(1)}% (${activeStats.validatedCount}/${totalPubs})</span>
+      </div>
+      <div class="progress-bar-wrap">
+        ${allStats.map(item => {
+          const widthPct = ((item.stats.validatedCount / totalPubs) * 100);
+          return `<div class="progress-bar-segment" style="width:${widthPct}%;background:${item.player.color};" title="${item.player.name}: ${item.stats.validatedCount}"></div>`;
+        }).join("")}
+      </div>
+    </div>
+  `;
+  els.leaderboardTabContent.innerHTML = podiumHTML;
+
+  // Badges Tab
+  let unlockedCount = 0;
+  const badgesHTML = `
+    <div class="badges-grid">
+      ${BADGES.map(badge => {
+        const isUnlocked = badge.check(activePlayer, activeStats);
+        if (isUnlocked) unlockedCount++;
+        return `
+          <div class="badge-card ${isUnlocked ? "is-unlocked" : "is-locked"}">
+            <div class="badge-icon">${badge.icon}</div>
+            <div>
+              <div class="badge-title">${escapeHTML(badge.title)} ${isUnlocked ? "✓" : "🔒"}</div>
+              <div class="badge-desc">${escapeHTML(badge.desc)}</div>
+            </div>
+          </div>
+        `;
+      }).join("")}
+    </div>
+  `;
+  els.badgesTabContent.innerHTML = badgesHTML;
+  els.unlockedBadgesCount.textContent = `${unlockedCount}/${BADGES.length}`;
+
+  // Regions Tab
+  const regionsMap = new Map();
+  pubs.forEach(p => {
+    const reg = p.region || p.locality || "Altre regioni";
+    if (!regionsMap.has(reg)) regionsMap.set(reg, { name: reg, total: 0, validated: 0 });
+    const regObj = regionsMap.get(reg);
+    regObj.total++;
+    if (activeStats.validatedPubs.some(vp => vp.id === p.id)) {
+      regObj.validated++;
+    }
+  });
+
+  const topRegions = Array.from(regionsMap.values())
+    .sort((a, b) => b.total - a.total)
+    .slice(0, 15);
+
+  const regionsHTML = `
+    <div style="display:flex;flex-direction:column;gap:10px;">
+      ${topRegions.map(reg => `
+        <div style="padding:8px 12px;background:var(--surface);border-radius:var(--radius);border:1px solid var(--line);">
+          <div style="display:flex;justify-content:space-between;font-weight:750;font-size:13px;margin-bottom:4px;">
+            <span>${escapeHTML(reg.name)}</span>
+            <span>${reg.validated} / ${reg.total} visitati</span>
+          </div>
+          <div style="height:6px;background:var(--line);border-radius:999px;overflow:hidden;">
+            <div style="height:100%;background:var(--accent);width:${((reg.validated / reg.total) * 100)}%;"></div>
+          </div>
+        </div>
+      `).join("")}
+    </div>
+  `;
+  els.regionsTabContent.innerHTML = regionsHTML;
+}
+
+/* ==========================================================================
+   17. Pub Crawl Planner, Export & Share Engine
+   ========================================================================== */
+
+/**
+ * Calculates optimal walking route between user GPS location and N closest unvisited pubs.
+ */
+function planPubCrawl() {
+  if (!lastUserCoords && !pubs.length) {
+    showToast("Attiva prima 'Vicino a me' per pianificare dal tuo punto GPS.", "bad", "📍");
+    return;
+  }
+
+  const startCoords = lastUserCoords || { latitude: pubs[0].lat, longitude: pubs[0].lng };
+  const count = parseInt(els.crawlPubCount.value, 10) || 3;
+  const unvisitedOnly = els.crawlUnvisitedOnly.checked;
+
+  let candidates = pubs.slice();
+  if (unvisitedOnly) {
+    candidates = candidates.filter(p => {
+      const claim = getClaimPlayer(p.id);
+      return !claim || claim.id !== activePlayerId;
+    });
+  }
+
+  if (candidates.length === 0) {
+    els.crawlResults.innerHTML = '<div class="empty">Nessun pub disponibile con i criteri selezionati.</div>';
+    return;
+  }
+
+  const stops = [];
+  let currentLat = startCoords.latitude;
+  let currentLng = startCoords.longitude;
+  let remaining = candidates.slice();
+
+  for (let i = 0; i < count && remaining.length > 0; i++) {
+    let nearestIdx = -1;
+    let nearestDist = Infinity;
+    for (let j = 0; j < remaining.length; j++) {
+      const dist = distanceMeters(currentLat, currentLng, remaining[j].lat, remaining[j].lng);
+      if (dist < nearestDist) {
+        nearestDist = dist;
+        nearestIdx = j;
+      }
+    }
+    if (nearestIdx >= 0) {
+      const chosen = remaining.splice(nearestIdx, 1)[0];
+      stops.push({ pub: chosen, legDistanceMeters: nearestDist });
+      currentLat = chosen.lat;
+      currentLng = chosen.lng;
+    }
+  }
+
+  activeCrawlRoute = stops;
+  renderCrawlRoute(stops, startCoords);
+}
+
+/**
+ * Renders the calculated Pub Crawl polyline and step markers on the Leaflet map.
+ * @param {Array<Object>} stops - Ordered stop list
+ * @param {Object} startCoords - Starting coordinates
+ */
+function renderCrawlRoute(stops, startCoords) {
+  crawlRouteLayer.clearLayers();
+  if (!stops.length) return;
+
+  const latLngs = [
+    [startCoords.latitude, startCoords.longitude],
+    ...stops.map(s => [s.pub.lat, s.pub.lng])
+  ];
+
+  const polyline = L.polyline(latLngs, {
+    color: "#7c1d1d",
+    weight: 4,
+    opacity: 0.9,
+    dashArray: "6, 8",
+    lineJoin: "round"
+  }).addTo(crawlRouteLayer);
+
+  stops.forEach((stop, idx) => {
+    const icon = L.divIcon({
+      html: `<div style="background:#7c1d1d;color:#fff;font-weight:900;border:2px solid #fff;border-radius:999px;width:28px;height:28px;display:grid;place-items:center;box-shadow:0 2px 5px rgba(0,0,0,0.35);">${idx + 1}</div>`,
+      className: "crawl-step-marker",
+      iconSize: [28, 28]
+    });
+    L.marker([stop.pub.lat, stop.pub.lng], { icon })
+      .bindPopup(`<strong>Tappa ${idx + 1}: ${escapeHTML(stop.pub.name)}</strong><br>${escapeHTML(stop.pub.fullAddress)}<br>Distanza: ${formatDistance(stop.legDistanceMeters)}`)
+      .addTo(crawlRouteLayer);
+  });
+
+  map.fitBounds(polyline.getBounds(), { padding: [50, 50] });
+
+  const totalMeters = stops.reduce((acc, s) => acc + s.legDistanceMeters, 0);
+  const walkingMinutes = Math.round((totalMeters / 1000) / 4.5 * 60);
+
+  els.crawlResults.innerHTML = `
+    <div class="crawl-summary-box">
+      <div>🚶 Percorso totale: ${formatDistance(totalMeters)} (~${walkingMinutes} min a piedi)</div>
+      <div style="font-size:12px;color:var(--muted);margin-top:2px;">Tappe: ${stops.length} pub Wetherspoon</div>
+    </div>
+    <div class="crawl-step-list">
+      ${stops.map((s, idx) => `
+        <div class="crawl-step-item">
+          <div class="crawl-step-num">${idx + 1}</div>
+          <div style="flex:1;">
+            <div style="font-weight:800;">${escapeHTML(s.pub.name)}</div>
+            <div style="font-size:12px;color:var(--muted);">${escapeHTML(s.pub.locality || s.pub.region)} • +${formatDistance(s.legDistanceMeters)}</div>
+          </div>
+          <button class="secondary" type="button" onclick="focusPub('${escapeAttr(s.pub.id)}')" style="min-height:32px;padding:4px 8px;font-size:12px;">Mappa</button>
+        </div>
+      `).join("")}
+    </div>
+  `;
+
+  showToast(`Itinerario generato: ${stops.length} pub (${formatDistance(totalMeters)})`, "good", "🚶");
+}
+
+/**
+ * Clears the active Pub Crawl route overlay from the map.
+ */
+function clearCrawlRoute() {
+  crawlRouteLayer.clearLayers();
+  activeCrawlRoute = null;
+  if (els.crawlResults) els.crawlResults.innerHTML = "";
+  showToast("Itinerario Pub Crawl rimosso", "", "🧹");
+}
+
+/**
+ * Triggers browser download of a dynamically generated text file.
+ * @param {string} filename - Target file name
+ * @param {string} mimeType - MIME Content-Type
+ * @param {string} content - Text payload
+ */
+function downloadFile(filename, mimeType, content) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+/**
+ * Exports all pub claims and coordinates as a GeoJSON FeatureCollection.
+ */
+function exportGeoJSON() {
+  const features = pubs.map(pub => {
+    const claim = getClaimPlayer(pub.id);
+    const votes = getClaimVotes(pub.id);
+    return {
+      type: "Feature",
+      geometry: {
+        type: "Point",
+        coordinates: [pub.lng, pub.lat]
+      },
+      properties: {
+        id: pub.id,
+        name: pub.name,
+        address: pub.fullAddress,
+        phone: pub.telephone,
+        claimedBy: claim ? claim.name : null,
+        status: !claim ? "free" : (isClaimValidated(pub.id) ? "validated" : "pending"),
+        votes: votes
+      }
+    };
+  });
+
+  const geojson = {
+    type: "FeatureCollection",
+    features
+  };
+
+  downloadFile("wetherspoon-pub-race.geojson", "application/json", JSON.stringify(geojson, null, 2));
+  showToast("File GeoJSON scaricato!", "good", "📥");
+}
+
+/**
+ * Exports pub visit history as a CSV file.
+ */
+function exportCSV() {
+  const headers = ["Pub ID", "Name", "Latitude", "Longitude", "Address", "Locality", "Region", "Postcode", "Claimed By", "Status"];
+  const rows = pubs.map(pub => {
+    const claim = getClaimPlayer(pub.id);
+    const status = !claim ? "Free" : (isClaimValidated(pub.id) ? "Validated" : "Pending");
+    return [
+      pub.id,
+      `"${(pub.name || "").replaceAll('"', '""')}"`,
+      pub.lat,
+      pub.lng,
+      `"${(pub.fullAddress || "").replaceAll('"', '""')}"`,
+      `"${(pub.locality || "").replaceAll('"', '""')}"`,
+      `"${(pub.region || "").replaceAll('"', '""')}"`,
+      `"${(pub.postcode || "").replaceAll('"', '""')}"`,
+      claim ? claim.name : "",
+      status
+    ].join(",");
+  });
+
+  const csvContent = [headers.join(","), ...rows].join("\n");
+  downloadFile("wetherspoon-pub-race.csv", "text/csv;charset=utf-8;", csvContent);
+  showToast("File CSV scaricato!", "good", "📥");
+}
+
+/**
+ * Generates a high-res summary card on HTML5 Canvas for sharing on social media.
+ */
+function generateShareCard() {
+  const canvas = els.shareCanvas;
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  const player = getActivePlayer();
+  const stats = calculatePlayerStats(player.id);
+  const totalPubs = pubs.length || 850;
+  const pct = ((stats.validatedCount / totalPubs) * 100).toFixed(1);
+
+  // Card Background Gradient
+  const bgGrad = ctx.createLinearGradient(0, 0, 600, 400);
+  bgGrad.addColorStop(0, player.dark || "#1e293b");
+  bgGrad.addColorStop(1, "#0f172a");
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, 600, 400);
+
+  // Border & Inner Panel
+  ctx.fillStyle = "rgba(255, 255, 255, 0.06)";
+  ctx.fillRect(20, 20, 560, 360);
+  ctx.strokeStyle = player.color || "#7c1d1d";
+  ctx.lineWidth = 3;
+  ctx.strokeRect(20, 20, 560, 360);
+
+  // Brand Box
+  ctx.fillStyle = player.color || "#7c1d1d";
+  ctx.fillRect(40, 40, 50, 50);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 20px Inter, sans-serif";
+  ctx.fillText("JDW", 46, 72);
+
+  // Header Title
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 22px Inter, sans-serif";
+  ctx.fillText("Wetherspoon Pub Race", 104, 60);
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "14px Inter, sans-serif";
+  ctx.fillText("Scheda Giocatore Ufficiale", 104, 82);
+
+  // Player Name
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 32px Inter, sans-serif";
+  ctx.fillText(player.name, 40, 150);
+
+  // Big Stat Value
+  ctx.fillStyle = player.color || "#38bdf8";
+  ctx.font = "bold 64px Inter, sans-serif";
+  ctx.fillText(String(stats.validatedCount), 40, 230);
+
+  ctx.fillStyle = "#cbd5e1";
+  ctx.font = "bold 16px Inter, sans-serif";
+  ctx.fillText(`Pub Validati su ${totalPubs} totali (${pct}%)`, 40, 260);
+
+  // Metadata Line
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "14px Inter, sans-serif";
+  ctx.fillText(`In attesa di voto: ${stats.pendingCount} | Voti espressi: ${stats.votesCastCount}`, 40, 290);
+
+  // Card Footer
+  ctx.fillStyle = "#64748b";
+  ctx.font = "12px Inter, sans-serif";
+  ctx.fillText("Wetherspoon Pub Race • Daniel, Stefano e Nicola", 40, 350);
+}
+
+/**
+ * Downloads the rendered share card as a PNG image.
+ */
+function downloadShareCard() {
+  const canvas = els.shareCanvas;
+  if (!canvas) return;
+  const link = document.createElement("a");
+  link.download = `wetherspoon-card-${activePlayerId}.png`;
+  link.href = canvas.toDataURL("image/png");
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  showToast("Immagine card scaricata!", "good", "🖼️");
+}
+
+/* ==========================================================================
+   18. Interactive Focus, String Sanitization & Service Worker Registration
    ========================================================================== */
 
 /**
@@ -2007,7 +3069,7 @@ function registerServiceWorker() {
 }
 
 /* ==========================================================================
-   17. UI Event Listeners & Application Bootstrap
+   19. UI Event Listeners & Application Bootstrap
    ========================================================================== */
 
 els.sheetToggleBtn.addEventListener("click", event => {
@@ -2025,7 +3087,7 @@ els.mobileSheetBar.addEventListener("click", event => {
 els.playerPicker.addEventListener("click", event => {
   const button = event.target.closest("[data-player-id]");
   if (!button) return;
-  setActivePlayer(button.dataset.playerId);
+  selectPlayer(button.dataset.playerId);
 });
 
 els.filterTabs.addEventListener("click", event => {
@@ -2038,11 +3100,124 @@ els.searchInput.addEventListener("input", filterPubs);
 els.fitBtn.addEventListener("click", () => fitToVisible());
 els.nearMeBtn.addEventListener("click", centerMapFromGPS);
 els.refreshDataBtn.addEventListener("click", () => loadPubsFromAPI({ forceRefresh: true }));
+els.syncQueueBtn.addEventListener("click", processOfflineSyncQueue);
 els.clearBtn.addEventListener("click", () => {
   els.searchInput.value = "";
   setActiveFilter("all");
 });
 
+// Toolbar Buttons
+els.statsBtn.addEventListener("click", () => {
+  renderStatsModal();
+  openModal(els.statsModal);
+});
+
+els.crawlBtn.addEventListener("click", () => {
+  openModal(els.crawlModal);
+});
+
+els.exportBtn.addEventListener("click", () => {
+  generateShareCard();
+  openModal(els.exportModal);
+});
+
+els.themeToggleBtn.addEventListener("click", toggleTheme);
+
+els.pinLockBtn.addEventListener("click", () => {
+  const player = getActivePlayer();
+  const currentPin = getPlayerPin(player.id);
+  const newPin = prompt(`Imposta PIN a 4 cifre per ${player.name} (lascia vuoto per rimuovere):`, currentPin);
+  if (newPin !== null) {
+    const trimmed = newPin.trim();
+    if (trimmed && !/^\d{4}$/.test(trimmed)) {
+      alert("Il PIN deve essere composto da esattamente 4 cifre numeriche.");
+    } else {
+      setPlayerPin(player.id, trimmed);
+      showToast(trimmed ? `PIN impostato per ${player.name}` : `PIN rimosso per ${player.name}`, "good", "🔒");
+    }
+  }
+});
+
+// Stats Modal Tabs
+els.statsModal.querySelectorAll(".modal-tab").forEach(tabBtn => {
+  tabBtn.addEventListener("click", () => {
+    els.statsModal.querySelectorAll(".modal-tab").forEach(t => t.classList.remove("is-active"));
+    tabBtn.classList.add("is-active");
+    const target = tabBtn.dataset.tab;
+    els.leaderboardTabContent.hidden = target !== "leaderboard";
+    els.badgesTabContent.hidden = target !== "badges";
+    els.regionsTabContent.hidden = target !== "regions";
+  });
+});
+
+// Crawl Planner Buttons
+els.generateCrawlBtn.addEventListener("click", planPubCrawl);
+els.clearCrawlBtn.addEventListener("click", clearCrawlRoute);
+
+// Export Buttons
+els.exportGeoJsonBtn.addEventListener("click", exportGeoJSON);
+els.exportCsvBtn.addEventListener("click", exportCSV);
+els.downloadShareCardBtn.addEventListener("click", downloadShareCard);
+
+// PIN Modal
+els.pinSubmitBtn.addEventListener("click", () => {
+  const enteredPin = els.pinInputField.value.trim();
+  const targetId = targetPinPlayerId || activePlayerId;
+  const activePin = getPlayerPin(targetId);
+  const isValid = enteredPin === activePin;
+  closeModal(els.pinModal);
+  if (pendingPinCallback) {
+    pendingPinCallback(isValid);
+    pendingPinCallback = null;
+  }
+});
+
+if (els.pinResetBtn) {
+  els.pinResetBtn.addEventListener("click", () => {
+    const targetId = targetPinPlayerId || activePlayerId;
+    const player = getPlayer(targetId);
+    setPlayerPin(targetId, "");
+    closeModal(els.pinModal);
+    showToast(`PIN resettato per ${player ? player.name : targetId}`, "good", "🔓");
+    if (pendingPinCallback) {
+      pendingPinCallback(true);
+      pendingPinCallback = null;
+    }
+  });
+}
+
+els.pinCancelBtn.addEventListener("click", () => {
+  closeModal(els.pinModal);
+  if (pendingPinCallback) {
+    pendingPinCallback(false);
+    pendingPinCallback = null;
+  }
+});
+
+// Confirmation Modal
+els.confirmOkBtn.addEventListener("click", () => {
+  closeModal(els.confirmModal);
+  if (pendingConfirmCallback) {
+    pendingConfirmCallback();
+    pendingConfirmCallback = null;
+  }
+});
+
+els.confirmCancelBtn.addEventListener("click", () => {
+  closeModal(els.confirmModal);
+  pendingConfirmCallback = null;
+});
+
+// Modal close buttons and backdrop dismiss
+document.querySelectorAll(".modal-backdrop").forEach(backdrop => {
+  backdrop.addEventListener("click", event => {
+    if (event.target === backdrop || event.target.closest(".modal-close")) {
+      closeModal(backdrop);
+    }
+  });
+});
+
+// Global Game Actions Delegation
 document.addEventListener("click", event => {
   const button = event.target.closest("[data-game-action]");
   if (!button || button.disabled) return;
@@ -2058,6 +3233,7 @@ document.addEventListener("click", event => {
   }
 }, true);
 
+// Pub card clicks
 els.results.addEventListener("click", event => {
   const card = event.target.closest(".card");
   if (!card) return;
@@ -2071,6 +3247,18 @@ els.results.addEventListener("keydown", event => {
   focusPub(card.dataset.id);
 });
 
+// Online sync event
+window.addEventListener("online", () => {
+  showToast("Connessione internet ripristinata!", "good", "📶");
+  processOfflineSyncQueue();
+});
+
+// Reset Nicola's PIN immediately as requested
+setPlayerPin("nicola", "");
+
+// Bootstrap
+applyTheme();
+updateSyncQueueButton();
 renderPlayerPicker();
 updateSidebarControls();
 registerServiceWorker();
@@ -2081,4 +3269,6 @@ try {
   console.error(error);
   setStatus("Errore iniziale nello script. Controlla la console del browser.", "bad");
 }
+
+
 

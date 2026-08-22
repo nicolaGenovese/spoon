@@ -14,6 +14,15 @@
     integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
     crossorigin=""
   />
+  <!-- Leaflet MarkerCluster CSS for high-performance pub clustering -->
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css"
+  />
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css"
+  />
   <link rel="stylesheet" href="styles.css" />
 
   <!-- Leaflet JavaScript library -->
@@ -22,6 +31,8 @@
     integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
     crossorigin=""
   ></script>
+  <!-- Leaflet MarkerCluster JavaScript library -->
+  <script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"></script>
   <!-- Supabase client library and cloud configuration (optional; falls back to localStorage if disabled) -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="cloud-config.js"></script>
@@ -42,10 +53,19 @@
       <!-- Application brand header -->
       <div class="brand">
         <div class="logo">JDW</div>
-        <div>
+        <div class="brand-text">
           <h1>Wetherspoon Pub Race</h1>
           <div class="subtitle">Daniel, Stefano e Nicola</div>
         </div>
+      </div>
+
+      <!-- Quick Action Toolbar (Stats, Crawl Planner, Export, Dark Mode, PIN) -->
+      <div class="toolbar" role="toolbar" aria-label="Strumenti di gioco">
+        <button id="statsBtn" class="toolbar-btn" type="button" title="Classifica e Trofei">🏆 Statistiche</button>
+        <button id="crawlBtn" class="toolbar-btn" type="button" title="Pianifica giro dei pub">🚶 Giro Pub</button>
+        <button id="exportBtn" class="toolbar-btn" type="button" title="Esporta e Condividi">📤 Condividi</button>
+        <button id="themeToggleBtn" class="toolbar-btn icon-only" type="button" title="Tema Scuro / Chiaro" aria-label="Cambia tema">🌙</button>
+        <button id="pinLockBtn" class="toolbar-btn icon-only" type="button" title="Sicurezza PIN profilo" aria-label="Imposta PIN">🔒</button>
       </div>
 
       <!-- System status and live API refresh panel -->
@@ -54,7 +74,10 @@
           <span id="statusDot" class="dot"></span>
           <span id="statusText">Caricamento dati pub Wetherspoon...</span>
         </div>
-        <button id="refreshDataBtn" class="secondary refresh-data" type="button">Aggiorna dati</button>
+        <div class="row status-actions">
+          <button id="refreshDataBtn" class="secondary refresh-data" type="button">Aggiorna dati</button>
+          <button id="syncQueueBtn" class="secondary sync-queue-btn" type="button" style="display:none;">Sincronizza offline</button>
+        </div>
       </div>
 
       <!-- Active player selector -->
@@ -92,6 +115,131 @@
     <!-- Interactive Leaflet map container -->
     <section id="map" aria-label="Mappa interattiva dei pub"></section>
   </main>
+
+  <!-- Floating real-time toast notifications container -->
+  <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Modal: Statistics & Achievements Dashboard -->
+  <div id="statsModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-labelledby="statsTitle" aria-modal="true">
+      <div class="modal-header">
+        <h2 id="statsTitle">🏆 Statistiche & Trofei</h2>
+        <button class="modal-close" type="button" aria-label="Chiudi">&times;</button>
+      </div>
+      <div class="modal-tabs">
+        <button class="modal-tab is-active" data-tab="leaderboard">Classifica</button>
+        <button class="modal-tab" data-tab="badges">Trofei (<span id="unlockedBadgesCount">0</span>)</button>
+        <button class="modal-tab" data-tab="regions">Regioni UK</button>
+      </div>
+      <div class="modal-body">
+        <div id="leaderboardTabContent" class="tab-pane is-active"></div>
+        <div id="badgesTabContent" class="tab-pane" hidden></div>
+        <div id="regionsTabContent" class="tab-pane" hidden></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Pub Crawl Route Planner -->
+  <div id="crawlModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-labelledby="crawlTitle" aria-modal="true">
+      <div class="modal-header">
+        <h2 id="crawlTitle">🚶 Pianifica Giro dei Pub (Pub Crawl)</h2>
+        <button class="modal-close" type="button" aria-label="Chiudi">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">Calcola l'itinerario a piedi ottimizzato per visitare i Wetherspoon più vicini alla tua posizione.</p>
+        <div class="crawl-config-row">
+          <label for="crawlPubCount">Numero di tappe:</label>
+          <select id="crawlPubCount">
+            <option value="3" selected>3 pub</option>
+            <option value="4">4 pub</option>
+            <option value="5">5 pub</option>
+            <option value="7">7 pub (Tour de Force)</option>
+          </select>
+        </div>
+        <div class="crawl-config-row">
+          <label>
+            <input type="checkbox" id="crawlUnvisitedOnly" checked />
+            Solo pub non ancora visitati da te
+          </label>
+        </div>
+        <div class="row" style="margin-top:12px;">
+          <button id="generateCrawlBtn" type="button">Calcola itinerario</button>
+          <button id="clearCrawlBtn" class="secondary" type="button">Cancella percorso</button>
+        </div>
+        <div id="crawlResults" class="crawl-results" style="margin-top:14px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Export & Share Card Generator -->
+  <div id="exportModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-labelledby="exportTitle" aria-modal="true">
+      <div class="modal-header">
+        <h2 id="exportTitle">📤 Esporta & Condividi</h2>
+        <button class="modal-close" type="button" aria-label="Chiudi">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="export-section">
+          <h3>Esporta Dati</h3>
+          <div class="row">
+            <button id="exportGeoJsonBtn" type="button" class="secondary">Scarica GeoJSON</button>
+            <button id="exportCsvBtn" type="button" class="secondary">Scarica CSV</button>
+          </div>
+        </div>
+        <div class="export-section" style="margin-top:18px;">
+          <h3>Genera Card da Condividere</h3>
+          <p class="modal-desc">Crea un'immagine riassuntiva del tuo punteggio per WhatsApp e Instagram.</p>
+          <div id="shareCardPreview" class="share-card-preview">
+            <canvas id="shareCanvas" width="600" height="400"></canvas>
+          </div>
+          <button id="downloadShareCardBtn" type="button" style="margin-top:10px; width:100%;">Scarica Immagine Card</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Player Security PIN Setup & Unlock -->
+  <div id="pinModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-small" role="dialog" aria-labelledby="pinTitle" aria-modal="true">
+      <div class="modal-header">
+        <h2 id="pinTitle">🔒 Sicurezza PIN Profilo</h2>
+        <button class="modal-close" type="button" aria-label="Chiudi">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="pinPromptText" class="modal-desc">Imposta un PIN a 4 cifre per proteggere il tuo profilo giocatore.</p>
+        <div class="pin-input-wrap">
+          <input id="pinInputField" type="password" maxlength="4" pattern="[0-9]*" inputmode="numeric" placeholder="••••" autocomplete="off" />
+        </div>
+        <div class="row" style="margin-top:14px;">
+          <button id="pinSubmitBtn" type="button">Conferma</button>
+          <button id="pinCancelBtn" class="secondary" type="button">Annulla</button>
+        </div>
+        <div style="margin-top:12px; text-align:center;">
+          <button id="pinResetBtn" type="button" class="secondary" style="font-size:12px; min-height:28px; width:100%; border:none; background:transparent; color:var(--muted); text-decoration:underline; cursor:pointer;">Hai dimenticato il PIN? Resetta</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+
+  <!-- Modal: Generic Confirmation Dialog (e.g. out-of-range GPS claim) -->
+  <div id="confirmModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-small" role="dialog" aria-labelledby="confirmTitle" aria-modal="true">
+      <div class="modal-header">
+        <h2 id="confirmTitle">⚠️ Verifica Posizione</h2>
+        <button class="modal-close" type="button" aria-label="Chiudi">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirmModalText" class="modal-desc"></p>
+        <div class="row" style="margin-top:14px;">
+          <button id="confirmOkBtn" type="button">Conferma comunque</button>
+          <button id="confirmCancelBtn" class="secondary" type="button">Annulla</button>
+        </div>
+      </div>
+    </div>
+  </div>
 </body>
 </html>
+
 

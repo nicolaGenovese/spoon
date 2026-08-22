@@ -1,4 +1,16 @@
-/* Theme tokens shared by layout, controls, cards and map popups. */
+/* ==============================================================================
+   WETHERSPOON PUB RACE - STYLESHEET
+   ==============================================================================
+   Design System & Responsive Layout:
+   - Design tokens: CSS custom properties for theming, typography, and states.
+   - Desktop layout: Dual-column grid (sidebar + full viewport map).
+   - Mobile layout: Fullscreen map with interactive slide-up bottom sheet.
+   - Dynamic player theme support via CSS custom property injection.
+   ============================================================================== */
+
+/* ------------------------------------------------------------------------------
+   1. Theme Tokens & Global Variables
+   ------------------------------------------------------------------------------ */
 :root {
   --bg: #f4f6f8;
   --panel: #ffffff;
@@ -36,6 +48,9 @@ body {
   overflow: hidden;
 }
 
+/* ------------------------------------------------------------------------------
+   2. Desktop Application Grid Layout
+   ------------------------------------------------------------------------------ */
 .app {
   display: grid;
   grid-template-columns: minmax(360px, 420px) minmax(0, 1fr);
@@ -55,6 +70,7 @@ aside {
   overflow: hidden;
   z-index: 500;
 }
+
 
 .brand {
   display: flex;
@@ -354,6 +370,9 @@ input:focus-visible,
   background: rgba(255, 255, 255, 0.22);
 }
 
+/* ------------------------------------------------------------------------------
+   3. Sidebar Results List & Pub Cards
+   ------------------------------------------------------------------------------ */
 .results {
   flex: 1;
   min-height: 0;
@@ -472,6 +491,9 @@ input:focus-visible,
   text-align: center;
 }
 
+/* ------------------------------------------------------------------------------
+   4. Interactive Leaflet Map & Custom Popups
+   ------------------------------------------------------------------------------ */
 #map {
   width: 100%;
   height: 100vh;
@@ -585,6 +607,9 @@ input:focus-visible,
   background: var(--surface-strong);
 }
 
+/* ------------------------------------------------------------------------------
+   5. Responsive Mobile Bottom-Sheet (<= 900px) & Touch Viewports
+   ------------------------------------------------------------------------------ */
 @media (max-width: 900px) {
   body {
     overflow: hidden;

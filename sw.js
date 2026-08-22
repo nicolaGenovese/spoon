@@ -1,6 +1,16 @@
+/**
+ * @file sw.js
+ * @description Progressive Web Application (PWA) Service Worker.
+ *
+ * Implements an offline cache-first strategy with network update fallback
+ * for the core application shell assets.
+ */
 "use strict";
 
+/** @type {string} Unique cache identifier incremented on new releases */
 const CACHE_NAME = "spoon-pub-race-v1";
+
+/** @type {string[]} Core application shell assets cached for offline use */
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -11,6 +21,10 @@ const APP_SHELL = [
   "./icon.svg"
 ];
 
+/**
+ * Service Worker 'install' event.
+ * Pre-caches all essential application shell assets and forces active state via skipWaiting().
+ */
 self.addEventListener("install", event => {
   event.waitUntil(
     caches.open(CACHE_NAME)
@@ -19,6 +33,10 @@ self.addEventListener("install", event => {
   );
 });
 
+/**
+ * Service Worker 'activate' event.
+ * Purges outdated caches from previous versions and claims active clients immediately.
+ */
 self.addEventListener("activate", event => {
   event.waitUntil(
     caches.keys()
@@ -27,6 +45,11 @@ self.addEventListener("activate", event => {
   );
 });
 
+/**
+ * Service Worker 'fetch' event.
+ * Intercepts same-origin GET requests: fetches from the network, updates cache in background,
+ * and falls back to cached responses when offline.
+ */
 self.addEventListener("fetch", event => {
   const request = event.request;
   if (request.method !== "GET") return;
@@ -42,3 +65,4 @@ self.addEventListener("fetch", event => {
       .catch(() => caches.match(request))
   );
 });
+

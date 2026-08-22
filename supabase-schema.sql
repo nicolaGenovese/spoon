@@ -1,40 +1,63 @@
--- Schema gratuito per salvare le spunte condivise su Supabase.
--- Nota: senza login/auth questa configurazione e' adatta a un gioco tra amici:
--- chiunque apra la pagina pubblica puo' inviare modifiche tramite la chiave anon.
+-- ==============================================================================
+-- WETHERSPOON PUB RACE - SUPABASE DATABASE SCHEMA
+-- ==============================================================================
+-- Description:
+--   PostgreSQL schema enabling real-time multiplayer synchronization for the
+--   Wetherspoon Pub Race web application.
+--
+-- Security Model:
+--   Designed for friendly / trusted group play using Supabase Anonymous (`anon`)
+--   access keys. Row Level Security (RLS) policies enforce valid player IDs,
+--   valid vote types, and prevent self-voting.
+-- ==============================================================================
 
+-- ------------------------------------------------------------------------------
+-- 1. Table: pub_claims
+-- Stores pub visit claims made by players.
+-- ------------------------------------------------------------------------------
 create table if not exists public.pub_claims (
   pub_id text primary key,
   player_id text not null check (player_id in ('daniel', 'stefano', 'nicola')),
   claimed_at timestamptz not null default now()
 );
 
+-- Index on player_id for fast filtering and score calculation
 create index if not exists pub_claims_player_id_idx
   on public.pub_claims (player_id);
 
+-- Enable Row Level Security
 alter table public.pub_claims enable row level security;
 
+-- Drop existing policies to allow idempotent re-execution
 drop policy if exists "pub_claims_select_public" on public.pub_claims;
 drop policy if exists "pub_claims_insert_public" on public.pub_claims;
 drop policy if exists "pub_claims_delete_public" on public.pub_claims;
 
+-- Allow anonymous read access to all claims
 create policy "pub_claims_select_public"
   on public.pub_claims
   for select
   to anon
   using (true);
 
+-- Allow anonymous inserts restricted to valid player IDs
 create policy "pub_claims_insert_public"
   on public.pub_claims
   for insert
   to anon
   with check (player_id in ('daniel', 'stefano', 'nicola'));
 
+-- Allow anonymous deletion of claims (e.g., player unclaims or consensus rejects)
 create policy "pub_claims_delete_public"
   on public.pub_claims
   for delete
   to anon
   using (true);
 
+-- ------------------------------------------------------------------------------
+-- 2. Table: pub_claim_votes
+-- Stores peer validation votes ('approve' or 'reject') cast by other players.
+-- ------------------------------------------------------------------------------
 create table if not exists public.pub_claim_votes (
   pub_id text not null references public.pub_claims(pub_id) on delete cascade,
   voter_id text not null check (voter_id in ('daniel', 'stefano', 'nicola')),
@@ -43,9 +66,14 @@ create table if not exists public.pub_claim_votes (
   primary key (pub_id, voter_id)
 );
 
+-- Index on pub_id for fast aggregation of votes per pub
 create index if not exists pub_claim_votes_pub_id_idx
   on public.pub_claim_votes (pub_id);
 
+-- ------------------------------------------------------------------------------
+-- 3. Trigger Function: Reject Self-Voting
+-- Prevents a player from voting on their own pub claim.
+-- ------------------------------------------------------------------------------
 create or replace function public.pub_claim_votes_reject_self_vote()
 returns trigger
 language plpgsql
@@ -72,19 +100,23 @@ create trigger pub_claim_votes_reject_self_vote_trigger
   for each row
   execute function public.pub_claim_votes_reject_self_vote();
 
+-- Enable Row Level Security on votes table
 alter table public.pub_claim_votes enable row level security;
 
+-- Drop existing vote policies
 drop policy if exists "pub_claim_votes_select_public" on public.pub_claim_votes;
 drop policy if exists "pub_claim_votes_insert_public" on public.pub_claim_votes;
 drop policy if exists "pub_claim_votes_update_public" on public.pub_claim_votes;
 drop policy if exists "pub_claim_votes_delete_public" on public.pub_claim_votes;
 
+-- Allow anonymous read access to all votes
 create policy "pub_claim_votes_select_public"
   on public.pub_claim_votes
   for select
   to anon
   using (true);
 
+-- Allow anonymous inserts of votes only if voter is not the claimant
 create policy "pub_claim_votes_insert_public"
   on public.pub_claim_votes
   for insert
@@ -100,6 +132,7 @@ create policy "pub_claim_votes_insert_public"
     )
   );
 
+-- Allow anonymous updates of votes (e.g. changing from reject to approve)
 create policy "pub_claim_votes_update_public"
   on public.pub_claim_votes
   for update
@@ -116,5 +149,6 @@ create policy "pub_claim_votes_update_public"
     )
   );
 
--- Nessuna policy delete anon per i voti: vengono rimossi solo via cascade
--- quando una spunta viene cancellata.
+-- Note: No direct delete policy for anonymous role on pub_claim_votes;
+-- votes are automatically deleted in cascade when a pub_claim record is deleted.
+

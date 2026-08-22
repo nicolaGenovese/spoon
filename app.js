@@ -1,27 +1,66 @@
+/**
+ * @file app.js
+ * @description Main application controller for the Wetherspoon Pub Race PWA.
+ *
+ * Handles live REST API data ingestion, Leaflet map rendering, player visit claims,
+ * peer-validation voting consensus, GPS geolocation distance tracking, and hybrid
+ * Supabase + LocalStorage state synchronization.
+ */
 "use strict";
 
-// Endpoint pubblico WordPress REST di Wetherspoon usato come sorgente live.
+/* ==========================================================================
+   1. Configuration & Constants
+   ========================================================================== */
+
+/** @type {string} Public WordPress REST API endpoint for J D Wetherspoon pubs */
 const PUBS_API_URL = "https://www.jdwetherspoon.com/wp-json/wp/v2/pubs";
+
+/** @type {string} Comma-separated list of WP REST fields requested */
 const PUBS_API_FIELDS = "id,slug,link,title,acf";
+
+/** @type {number} Number of pub records fetched per page */
 const PUBS_API_PAGE_SIZE = 100;
+
+/** @type {Object} Global cloud configuration object injected via cloud-config.js */
 const CLOUD_CONFIG = window.SPOON_CLOUD_CONFIG || {};
+
+/** @type {string} Target Supabase table name for pub claims */
 const CLOUD_TABLE = CLOUD_CONFIG.table || "pub_claims";
+
+/** @type {string} Target Supabase table name for peer validation votes */
 const CLOUD_VOTES_TABLE = CLOUD_CONFIG.votesTable || "pub_claim_votes";
 
-// Chiavi localStorage: lo stato del gioco resta salvato solo in questo browser.
+/* LocalStorage Keys for offline-first persistence */
 const CLAIMS_STORAGE_KEY = "wetherspoonPubRace.claims.api.v1";
 const CLAIM_VOTES_STORAGE_KEY = "wetherspoonPubRace.claimVotes.api.v1";
 const ACTIVE_PLAYER_STORAGE_KEY = "wetherspoonPubRace.activePlayer.v1";
 const ACTIVE_FILTER_STORAGE_KEY = "wetherspoonPubRace.activeFilter.v1";
 const PUBS_CACHE_STORAGE_KEY = "wetherspoonPubRace.pubs.cache.v1";
+
+/** @type {number} Cache expiration time in milliseconds (24 hours) */
 const PUBS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * @typedef {Object} Player
+ * @property {string} id - Unique player identifier ('daniel' | 'stefano' | 'nicola')
+ * @property {string} name - Player display name
+ * @property {string} color - Primary accent color for UI and map markers
+ * @property {string} dark - Darker accent color variant for borders and focus states
+ */
 const PLAYERS = [
   { id: "daniel", name: "Daniel", color: "#991b1b", dark: "#7f1d1d" },
   { id: "stefano", name: "Stefano", color: "#2563eb", dark: "#1d4ed8" },
   { id: "nicola", name: "Nicola", color: "#15803d", dark: "#166534" }
 ];
+
+/** @type {Map<string, Player>} Fast lookup map of players indexed by player ID */
 const PLAYER_BY_ID = new Map(PLAYERS.map(player => [player.id, player]));
+
+/**
+ * @typedef {Object} FilterTab
+ * @property {string} id - Filter identifier ('all' | 'free' | 'pending' | 'validated' | 'mine')
+ * @property {string} label - Display label in the UI
+ */
 const FILTERS = [
   { id: "all", label: "Tutti" },
   { id: "free", label: "Liberi" },
@@ -29,16 +68,30 @@ const FILTERS = [
   { id: "validated", label: "Validati" },
   { id: "mine", label: "Miei" }
 ];
+
+/** @type {Map<string, FilterTab>} Fast lookup map of filters indexed by filter ID */
 const FILTER_BY_ID = new Map(FILTERS.map(filter => [filter.id, filter]));
+
+/** @type {MediaQueryList} Media query tracking mobile vs desktop layout (<= 900px) */
 const mobileSheetQuery = window.matchMedia("(max-width: 900px)");
 
+/* ==========================================================================
+   2. Map & Geolocation Initialization
+   ========================================================================== */
+
+/** @type {HTMLElement} DOM element containing the Leaflet map */
 const mapElement = document.getElementById("map");
+
+/** @type {L.Map} Leaflet map instance centered over Great Britain */
 const map = L.map(mapElement, {
   scrollWheelZoom: true,
   updateWhenIdle: true
 }).setView([54.5, -3.2], 6);
 
-// Le tile OpenStreetMap sono separate dai dati pub caricati dall'API Wetherspoon.
+/**
+ * OpenStreetMap raster tile layer.
+ * Tiles are rendered independently from pub data loaded via the JDW REST API.
+ */
 L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 19,
   keepBuffer: 5,
@@ -47,17 +100,32 @@ L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
   attribution: "&copy; OpenStreetMap contributors"
 }).addTo(map);
 
+/** @type {L.LayerGroup} Layer group containing all pub circle markers */
 const markersLayer = L.layerGroup().addTo(map);
+
+/** @type {L.LayerGroup} Layer group displaying the user's current GPS location and accuracy circle */
 const userLocationLayer = L.layerGroup().addTo(map);
+
+/** @type {number} Mean radius of Earth in meters for Haversine distance calculations */
 const EARTH_RADIUS_METERS = 6371000;
+
+/** @type {number} Map zoom level applied when focusing on a nearby pub */
 const NEARBY_PUB_ZOOM = 17;
+
+/** @type {number} Target GPS accuracy in meters to consider a location fix optimal */
 const GPS_DESIRED_ACCURACY_METERS = 25;
+
+/** @type {number} Maximum duration to wait for a high-accuracy GPS fix in milliseconds */
 const GPS_MAX_WAIT_MS = 16000;
+
+/** @enum {number} Standard Geolocation API error codes */
 const GEOLOCATION_ERROR = {
   PERMISSION_DENIED: 1,
   POSITION_UNAVAILABLE: 2,
   TIMEOUT: 3
 };
+
+/** @type {L.CircleMarkerOptions} Default visual style for unclaimed (free) pub markers */
 const freeMarkerStyle = {
   radius: 6.5,
   color: "#ffffff",
@@ -68,19 +136,49 @@ const freeMarkerStyle = {
   className: "pub-marker pub-marker-free"
 };
 
-// Stato mutabile dell'app: pub caricati, ricerca, spunte e giocatore attivo.
+/* ==========================================================================
+   3. Application Mutable State
+   ========================================================================== */
+
+/** @type {Array<Object>} Complete list of loaded and deduplicated pub objects */
 let pubs = [];
+
+/** @type {Array<Object>} Currently visible pubs filtered by search query and active filter */
 let filteredPubs = [];
+
+/** @type {Object<string, string>} Dictionary mapping pub ID -> player ID who claimed the visit */
 let claims = loadClaims();
+
+/** @type {Object<string, Object<string, string>>} Dictionary mapping pub ID -> { voterId: 'approve'|'reject' } */
 let claimVotes = loadClaimVotes();
+
+/** @type {string} Currently selected active player ID */
 let activePlayerId = loadActivePlayerId();
+
+/** @type {string} Currently active category filter ID */
 let activeFilter = loadActiveFilter();
+
+/** @type {Object|null} Cached Supabase client instance */
 let cloudClient = null;
+
+/** @type {string} Currently highlighted pub ID */
 let selectedPubId = "";
+
+/** @type {boolean} Flag indicating whether GPS location acquisition is in progress */
 let isLocating = false;
+
+/** @type {boolean} Flag indicating whether pub data is currently being fetched */
 let isLoadingPubs = false;
+
+/** @type {Object|null} Last recorded user GPS coordinates and accuracy */
 let lastUserCoords = null;
+
+/** @type {Map<string, L.CircleMarker>} Map of Leaflet circle markers indexed by pub ID */
 const markerById = new Map();
+
+/* ==========================================================================
+   4. DOM Elements Cache
+   ========================================================================== */
 
 const els = {
   sidebar: document.getElementById("sidebar"),
@@ -99,10 +197,20 @@ const els = {
   statusText: document.getElementById("statusText")
 };
 
+/* ==========================================================================
+   5. Layout, Resizing & Mobile Bottom-Sheet Handlers
+   ========================================================================== */
+
+/**
+ * Invalidates Leaflet map dimensions to force tile recalculation after layout changes.
+ */
 function refreshMapSize() {
   map.invalidateSize({ animate: false, pan: false });
 }
 
+/**
+ * Debounces and schedules a map size refresh via requestAnimationFrame and a fallback timeout.
+ */
 function scheduleMapRefresh() {
   requestAnimationFrame(() => {
     refreshMapSize();
@@ -119,10 +227,18 @@ if ("ResizeObserver" in window) {
   resizeObserver.observe(mapElement);
 }
 
+/**
+ * Checks whether the current viewport matches the mobile bottom-sheet layout (<= 900px).
+ * @returns {boolean} True if mobile screen width
+ */
 function isMobileSheetLayout() {
   return mobileSheetQuery.matches;
 }
 
+/**
+ * Controls the expanded / collapsed state of the mobile bottom-sheet drawer.
+ * @param {boolean} expanded - True to display the drawer, false to collapse down to map
+ */
 function setMobileSheetExpanded(expanded) {
   if (!isMobileSheetLayout()) {
     document.body.classList.remove("sheet-collapsed");
@@ -138,6 +254,9 @@ function setMobileSheetExpanded(expanded) {
   scheduleMapRefresh();
 }
 
+/**
+ * Synchronizes the mobile bottom-sheet layout on viewport resize or initial load.
+ */
 function syncMobileSheetLayout() {
   if (!isMobileSheetLayout()) {
     setMobileSheetExpanded(true);
@@ -150,6 +269,9 @@ function syncMobileSheetLayout() {
   }
 }
 
+/**
+ * Toggles the mobile bottom-sheet between expanded and collapsed states.
+ */
 function toggleMobileSheet() {
   const isCollapsed = document.body.classList.contains("sheet-collapsed");
   setMobileSheetExpanded(isCollapsed);
@@ -162,11 +284,26 @@ if (mobileSheetQuery.addEventListener) {
   mobileSheetQuery.addListener(syncMobileSheetLayout);
 }
 
+/**
+ * Updates the top status message and dot indicator class in the UI.
+ * @param {string} message - Status text to display
+ * @param {string} [type=""] - Status dot style class ('good' | 'bad' | '')
+ */
 function setStatus(message, type = "") {
   els.statusText.textContent = message;
   els.statusDot.className = ["dot", type].filter(Boolean).join(" ");
 }
 
+
+/* ==========================================================================
+   6. Cloud Synchronization & Local Storage Layer (Supabase & LocalStorage)
+   ========================================================================== */
+
+/**
+ * Initializes and returns the Supabase JavaScript client singleton.
+ * Returns null if cloud syncing is disabled or misconfigured.
+ * @returns {Object|null} Supabase client instance or null
+ */
 function getCloudClient() {
   if (!CLOUD_CONFIG.enabled || CLOUD_CONFIG.provider !== "supabase") return null;
   if (!CLOUD_CONFIG.supabaseUrl || !CLOUD_CONFIG.supabaseAnonKey || !window.supabase) return null;
@@ -178,38 +315,61 @@ function getCloudClient() {
   return cloudClient;
 }
 
+/**
+ * Checks whether Supabase cloud syncing is active and properly configured.
+ * @returns {boolean} True if cloud client is ready
+ */
 function isCloudConfigured() {
   return Boolean(getCloudClient());
 }
 
+/**
+ * Loads pub claims from localStorage.
+ * @returns {Object<string, string>} Dictionary mapping pubId -> playerId
+ */
 function loadClaims() {
   try {
     const stored = JSON.parse(localStorage.getItem(CLAIMS_STORAGE_KEY) || "{}");
     return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
   } catch (error) {
-    console.warn("Spunte non caricate", error);
+    console.warn("Could not load local claims", error);
     return {};
   }
 }
 
+/**
+ * Persists the current claims dictionary to browser localStorage.
+ */
 function saveClaims() {
   localStorage.setItem(CLAIMS_STORAGE_KEY, JSON.stringify(claims));
 }
 
+/**
+ * Loads peer validation votes from localStorage.
+ * @returns {Object<string, Object<string, string>>} Dictionary mapping pubId -> { voterId: vote }
+ */
 function loadClaimVotes() {
   try {
     const stored = JSON.parse(localStorage.getItem(CLAIM_VOTES_STORAGE_KEY) || "{}");
     return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
   } catch (error) {
-    console.warn("Validazioni non caricate", error);
+    console.warn("Could not load local validation votes", error);
     return {};
   }
 }
 
+/**
+ * Persists the current validation votes dictionary to browser localStorage.
+ */
 function saveClaimVotes() {
   localStorage.setItem(CLAIM_VOTES_STORAGE_KEY, JSON.stringify(claimVotes));
 }
 
+/**
+ * Converts Supabase database rows into the internal claims dictionary format.
+ * @param {Array<{pub_id: string, player_id: string}>} rows - Raw rows from Supabase
+ * @returns {Object<string, string>} Sanitized claims map
+ */
 function rowsToClaims(rows) {
   return Object.fromEntries(
     rows
@@ -218,6 +378,11 @@ function rowsToClaims(rows) {
   );
 }
 
+/**
+ * Converts Supabase database rows into the internal validation votes dictionary format.
+ * @param {Array<{pub_id: string, voter_id: string, vote: string}>} rows - Raw vote rows from Supabase
+ * @returns {Object<string, Object<string, string>>} Sanitized votes map
+ */
 function rowsToClaimVotes(rows) {
   return (rows || []).reduce((votesByPub, row) => {
     if (!row.pub_id || !PLAYER_BY_ID.has(row.voter_id) || !["approve", "reject"].includes(row.vote)) {
@@ -231,6 +396,10 @@ function rowsToClaimVotes(rows) {
   }, {});
 }
 
+/**
+ * Fetches all claims and peer validation votes from Supabase and mirrors them into localStorage.
+ * @returns {Promise<boolean>} True if cloud sync succeeded, false otherwise
+ */
 async function loadCloudClaims() {
   const client = getCloudClient();
   if (!client) return false;
@@ -241,7 +410,7 @@ async function loadCloudClaims() {
   ]);
 
   if (claimsResult.error || votesResult.error) {
-    console.warn("Spunte cloud non caricate", claimsResult.error || votesResult.error);
+    console.warn("Cloud claims could not be fetched", claimsResult.error || votesResult.error);
     return false;
   }
 
@@ -252,6 +421,12 @@ async function loadCloudClaims() {
   return true;
 }
 
+/**
+ * Inserts a new pub visit claim into the Supabase database.
+ * @param {string|number} pubId - Unique ID of the pub
+ * @param {string} playerId - Player ID making the claim
+ * @returns {Promise<boolean>} True if inserted successfully, false on failure
+ */
 async function insertCloudClaim(pubId, playerId) {
   const client = getCloudClient();
   if (!client) return true;
@@ -261,13 +436,19 @@ async function insertCloudClaim(pubId, playerId) {
     .insert({ pub_id: String(pubId), player_id: playerId });
 
   if (error) {
-    console.warn("Spunta cloud non salvata", error);
+    console.warn("Cloud claim could not be saved", error);
     return false;
   }
 
   return true;
 }
 
+/**
+ * Removes a pub visit claim from the Supabase database (cascades to votes).
+ * @param {string|number} pubId - Unique ID of the pub
+ * @param {string} playerId - Player ID owning the claim
+ * @returns {Promise<boolean>} True if deleted successfully, false on failure
+ */
 async function deleteCloudClaim(pubId, playerId) {
   const client = getCloudClient();
   if (!client) return true;
@@ -279,13 +460,20 @@ async function deleteCloudClaim(pubId, playerId) {
     .eq("player_id", playerId);
 
   if (error) {
-    console.warn("Spunta cloud non rimossa", error);
+    console.warn("Cloud claim could not be deleted", error);
     return false;
   }
 
   return true;
 }
 
+/**
+ * Upserts a peer validation vote into the Supabase database.
+ * @param {string|number} pubId - Unique ID of the claimed pub
+ * @param {string} voterId - Player ID casting the vote
+ * @param {'approve'|'reject'} vote - Vote choice
+ * @returns {Promise<boolean>} True if saved successfully, false on failure
+ */
 async function upsertCloudVote(pubId, voterId, vote) {
   const client = getCloudClient();
   if (!client) return true;
@@ -298,51 +486,111 @@ async function upsertCloudVote(pubId, voterId, vote) {
     );
 
   if (error) {
-    console.warn("Validazione cloud non salvata", error);
+    console.warn("Cloud vote could not be saved", error);
     return false;
   }
 
   return true;
 }
 
+/* ==========================================================================
+   7. Player, Filter & Game State Getters
+   ========================================================================== */
+
+/**
+ * Loads the active player ID from localStorage, falling back to the first player.
+ * @returns {string} Player ID ('daniel' | 'stefano' | 'nicola')
+ */
 function loadActivePlayerId() {
   const stored = localStorage.getItem(ACTIVE_PLAYER_STORAGE_KEY);
   return PLAYER_BY_ID.has(stored) ? stored : PLAYERS[0].id;
 }
 
+/**
+ * Saves the currently active player ID to localStorage.
+ */
 function saveActivePlayerId() {
   localStorage.setItem(ACTIVE_PLAYER_STORAGE_KEY, activePlayerId);
 }
 
+/**
+ * Loads the active category filter ID from localStorage.
+ * @returns {string} Filter ID ('all' | 'free' | 'pending' | 'validated' | 'mine')
+ */
 function loadActiveFilter() {
   const stored = localStorage.getItem(ACTIVE_FILTER_STORAGE_KEY);
   return FILTER_BY_ID.has(stored) ? stored : FILTERS[0].id;
 }
 
+/**
+ * Saves the currently active category filter ID to localStorage.
+ */
 function saveActiveFilter() {
   localStorage.setItem(ACTIVE_FILTER_STORAGE_KEY, activeFilter);
 }
 
+/**
+ * Retrieves player metadata by player ID.
+ * @param {string} playerId - Unique player ID
+ * @returns {Player|null} Player object or null if not found
+ */
 function getPlayer(playerId) {
   return PLAYER_BY_ID.get(playerId) || null;
 }
 
+/**
+ * Retrieves metadata for the currently active player.
+ * @returns {Player} Active Player object
+ */
 function getActivePlayer() {
   return getPlayer(activePlayerId) || PLAYERS[0];
 }
 
+/**
+ * Retrieves the player ID who claimed a specific pub.
+ * @param {string|number} pubId - Unique pub ID
+ * @returns {string} Player ID or empty string if unclaimed
+ */
 function getClaim(pubId) {
   return claims[String(pubId)] || "";
 }
 
+/**
+ * Retrieves the Player object for the claimant of a pub.
+ * @param {string|number} pubId - Unique pub ID
+ * @returns {Player|null} Claimant Player object or null if unclaimed
+ */
 function getClaimPlayer(pubId) {
   return getPlayer(getClaim(pubId));
 }
 
+/**
+ * Retrieves the validation votes object for a given pub.
+ * @param {string|number} pubId - Unique pub ID
+ * @returns {Object<string, string>} Map of voterId -> 'approve'|'reject'
+ */
 function getClaimVotes(pubId) {
   return claimVotes[String(pubId)] || {};
 }
 
+/* ==========================================================================
+   8. Peer Validation & Consensus Logic
+   ========================================================================== */
+
+/**
+ * @typedef {Object} VoteSummary
+ * @property {Player[]} approvals - Array of players who voted 'approve'
+ * @property {Player[]} rejections - Array of players who voted 'reject'
+ * @property {Player[]} pending - Array of eligible players who haven't voted yet
+ * @property {number} eligibleVotersCount - Total count of voters (excluding the claimant)
+ * @property {number} requiredRejections - Rejections needed to auto-cancel (equals eligible voters)
+ */
+
+/**
+ * Summarizes the voting status for a claimed pub.
+ * @param {string|number} pubId - Unique pub ID
+ * @returns {VoteSummary} Aggregated vote summary
+ */
 function getVoteSummary(pubId) {
   const claimedBy = getClaimPlayer(pubId);
   const votes = getClaimVotes(pubId);
@@ -355,13 +603,16 @@ function getVoteSummary(pubId) {
     approvals,
     rejections,
     pending,
-    // numero di giocatori che possono votare (esclude chi ha segnato la spunta)
     eligibleVotersCount: eligibleVoters.length,
-    // mantenuto per compatibilità con la logica esistente di annullamento
     requiredRejections: eligibleVoters.length
   };
 }
 
+/**
+ * Formats a list of players into a human-readable comma/and string (e.g. "Daniel e Stefano").
+ * @param {Player[]} players - List of player objects
+ * @returns {string} Formatted string
+ */
 function playerNamesText(players) {
   const names = players.map(player => player.name);
   if (!names.length) return "";
@@ -369,23 +620,40 @@ function playerNamesText(players) {
   return names.slice(0, -1).join(", ") + " e " + names[names.length - 1];
 }
 
+/**
+ * Determines whether a pub claim is fully validated.
+ * A visit is validated ONLY when ALL other eligible players have approved it.
+ * @param {string|number} pubId - Unique pub ID
+ * @returns {boolean} True if all peer approvals are present
+ */
 function isClaimValidated(pubId) {
   const summary = getVoteSummary(pubId);
-  // Una visita è considerata validata solo quando TUTTI gli altri giocatori hanno approvato
   return summary.eligibleVotersCount > 0 && summary.approvals.length === summary.eligibleVotersCount;
 }
 
+/**
+ * Calculates how many additional peer approvals are required for full validation.
+ * @param {string|number} pubId - Unique pub ID
+ * @returns {number} Number of remaining approvals needed
+ */
 function approvalsNeeded(pubId) {
   const s = getVoteSummary(pubId);
   return Math.max(0, (s.eligibleVotersCount || 0) - (s.approvals ? s.approvals.length : 0));
 }
 
+/**
+ * Checks whether a claim should be automatically canceled due to unanimous peer rejection.
+ * @param {string|number} pubId - Unique pub ID
+ * @returns {boolean} True if all opponents rejected the claim
+ */
 function shouldCancelClaim(pubId) {
   const summary = getVoteSummary(pubId);
   return summary.requiredRejections > 0 && summary.rejections.length >= summary.requiredRejections;
 }
 
-// Elimina spunte e voti salvati se l'API non restituisce più quel pub o giocatore.
+/**
+ * Cleans orphaned claims and votes from local memory if pubs or players no longer exist.
+ */
 function cleanClaims() {
   const validPubIds = new Set(pubs.map(pub => String(pub.id)));
   claims = Object.fromEntries(
@@ -405,20 +673,42 @@ function cleanClaims() {
   saveClaimVotes();
 }
 
+/* ==========================================================================
+   9. Score Calculation & UI Controls Rendering
+   ========================================================================== */
+
+/**
+ * Generates CSS custom property inline strings for player colors.
+ * @param {Player} player - Player object
+ * @returns {string} Inline style declaration
+ */
 function playerStyleVars(player) {
   return "--player-color: " + escapeAttr(player.color) + "; --player-dark: " + escapeAttr(player.dark) + ";";
 }
 
+/**
+ * Generates CSS custom property inline strings for claim accents.
+ * @param {Player} player - Player object
+ * @returns {string} Inline style declaration
+ */
 function claimStyleVars(player) {
   return "--claim-color: " + escapeAttr(player.color) + ";";
 }
 
+/**
+ * Calculates a player's official score (count of fully validated pub visits).
+ * @param {string} playerId - Player ID
+ * @returns {number} Score count
+ */
 function getScore(playerId) {
   return Object.entries(claims)
     .filter(([pubId, claimedBy]) => claimedBy === playerId && isClaimValidated(pubId))
     .length;
 }
 
+/**
+ * Renders the top player picker tab buttons with live scores.
+ */
 function renderPlayerPicker() {
   els.playerPicker.innerHTML = PLAYERS
     .map(player => {
@@ -436,6 +726,9 @@ function renderPlayerPicker() {
     .join("");
 }
 
+/**
+ * Renders the filter tab buttons with item counters.
+ */
 function renderFilterTabs() {
   els.filterTabs.innerHTML = FILTERS
     .map(filter => {
@@ -453,16 +746,34 @@ function renderFilterTabs() {
     .join("");
 }
 
+/**
+ * Updates all sidebar control components (player picker, filter tabs, result counter).
+ */
 function updateSidebarControls() {
   renderPlayerPicker();
   renderFilterTabs();
   updateResultSummary();
 }
 
+/**
+ * Computes the number of pubs matching a specific filter ID.
+ * @param {string} filterId - Filter identifier
+ * @returns {number} Matching pub count
+ */
 function getFilterCount(filterId) {
   return pubs.filter(pub => pubMatchesFilter(pub, filterId)).length;
 }
 
+/* ==========================================================================
+   10. Search & Filter Matching Logic
+   ========================================================================== */
+
+/**
+ * Evaluates whether a given pub satisfies the criteria of an active category filter.
+ * @param {Object} pub - Pub object
+ * @param {string} filterId - Filter identifier ('free'|'pending'|'validated'|'mine'|'all')
+ * @returns {boolean} True if matching
+ */
 function pubMatchesFilter(pub, filterId) {
   const claimedBy = getClaimPlayer(pub.id);
 
@@ -473,10 +784,20 @@ function pubMatchesFilter(pub, filterId) {
   return true;
 }
 
+/**
+ * Retrieves the normalized lowercase search term entered by the user.
+ * @returns {string} Search query
+ */
 function getSearchQuery() {
   return els.searchInput.value.trim().toLowerCase();
 }
 
+/**
+ * Performs case-insensitive matching across all textual properties of a pub.
+ * @param {Object} pub - Pub object
+ * @param {string} query - Lowercase search term
+ * @returns {boolean} True if query matches any pub field
+ */
 function pubMatchesSearch(pub, query) {
   if (!query) return true;
 
@@ -494,6 +815,9 @@ function pubMatchesSearch(pub, query) {
   return haystack.includes(query);
 }
 
+/**
+ * Updates the search result counter and enables/disables navigation action buttons.
+ */
 function updateResultSummary() {
   const noun = filteredPubs.length === 1 ? "risultato" : "risultati";
   els.resultSummary.textContent = filteredPubs.length + " " + noun;
@@ -503,6 +827,11 @@ function updateResultSummary() {
   els.refreshDataBtn.disabled = isLoadingPubs;
 }
 
+/**
+ * Sets the active category filter, saves to localStorage, and refreshes the pub list.
+ * @param {string} filterId - Target filter identifier
+ * @param {Object} [options={}] - Options object (e.g. { fit: false })
+ */
 function setActiveFilter(filterId, options = {}) {
   if (!FILTER_BY_ID.has(filterId)) return;
   activeFilter = filterId;
@@ -510,6 +839,10 @@ function setActiveFilter(filterId, options = {}) {
   filterPubs(options);
 }
 
+/**
+ * Sets the active player, updates styling, and refreshes the view.
+ * @param {string} playerId - Target player ID ('daniel' | 'stefano' | 'nicola')
+ */
 function setActivePlayer(playerId) {
   if (!PLAYER_BY_ID.has(playerId)) return;
   activePlayerId = playerId;
@@ -520,6 +853,16 @@ function setActivePlayer(playerId) {
   setStatus("Giocatore attivo: " + getActivePlayer().name + ".", "good");
 }
 
+
+/* ==========================================================================
+   11. Map Marker Styling & Game Actions
+   ========================================================================== */
+
+/**
+ * Computes Leaflet circle marker style options based on pub claim status.
+ * @param {Object} pub - Pub object
+ * @returns {L.CircleMarkerOptions} Circle marker styling configuration
+ */
 function markerStyleFor(pub) {
   const player = getClaimPlayer(pub.id);
   if (!player) return freeMarkerStyle;
@@ -534,7 +877,12 @@ function markerStyleFor(pub) {
   };
 }
 
-// Ogni pub può essere segnato da un solo giocatore; gli altri restano bloccati.
+/**
+ * Claims a pub visit for a given player.
+ * Enforces single-owner claiming and synchronizes with Supabase / localStorage.
+ * @param {string|number} pubId - Unique ID of the pub
+ * @param {string} playerId - Player ID making the claim
+ */
 async function claimPub(pubId, playerId) {
   const key = String(pubId);
   const pub = pubs.find(item => item.id === key);
@@ -569,6 +917,10 @@ async function claimPub(pubId, playerId) {
   focusPub(key);
 }
 
+/**
+ * Removes an existing visit claim made by the active player.
+ * @param {string|number} pubId - Unique ID of the pub
+ */
 async function unclaimPub(pubId) {
   const key = String(pubId);
   const pub = pubs.find(item => item.id === key);
@@ -598,6 +950,13 @@ async function unclaimPub(pubId) {
   focusPub(key);
 }
 
+/**
+ * Casts a peer validation vote ('approve' or 'reject') on another player's visit claim.
+ * If all opponents reject the visit, the claim is automatically canceled and deleted.
+ * @param {string|number} pubId - Unique pub ID
+ * @param {string} voterId - Player ID casting the vote
+ * @param {'approve'|'reject'} vote - Vote choice
+ */
 async function voteOnClaim(pubId, voterId, vote) {
   const key = String(pubId);
   const pub = pubs.find(item => item.id === key);
@@ -645,7 +1004,6 @@ async function voteOnClaim(pubId, voterId, vote) {
   }
 
   filterPubs({ fit: false });
-  // Mostra messaggi diversi se la validazione è completa o parziale
   if (vote === "approve") {
     if (isClaimValidated(key)) {
       setStatus("Visita validata: " + pub.name + ".", "good");
@@ -658,13 +1016,21 @@ async function voteOnClaim(pubId, voterId, vote) {
   focusPub(key);
 }
 
+/* ==========================================================================
+   12. HTML Popup & Card Component Builders
+   ========================================================================== */
+
+/**
+ * Builds the HTML string describing the peer-validation status badge in map popups.
+ * @param {Object} pub - Pub object
+ * @returns {string} HTML markup
+ */
 function validationStateHTML(pub) {
   const summary = getVoteSummary(pub.id);
   const approvals = playerNamesText(summary.approvals);
   const rejections = playerNamesText(summary.rejections);
   const pending = playerNamesText(summary.pending);
 
-  // Se tutte le approvazioni sono presenti, mostra lo stato "Validato".
   if (isClaimValidated(pub.id)) {
     return [
       '<div class="popup-state claimed" style="' + claimStyleVars(summary.approvals[0]) + '">Validato da ' + escapeHTML(approvals) + '</div>',
@@ -672,7 +1038,6 @@ function validationStateHTML(pub) {
     ].join("");
   }
 
-  // Se ci sono approvazioni ma non complete, segnala come parziale
   if (summary.approvals.length) {
     return [
       '<div class="popup-state pending">Parzialmente validato da ' + escapeHTML(approvals) + '</div>',
@@ -691,6 +1056,13 @@ function validationStateHTML(pub) {
   return '<div class="popup-state pending">In attesa di ' + escapeHTML(pending || "validazione") + '</div>';
 }
 
+/**
+ * Builds the HTML action buttons (Approve / Reject / Unclaim) inside map popups.
+ * @param {Object} pub - Pub object
+ * @param {Player} activePlayer - Currently active player
+ * @param {Player} claimedBy - Player who claimed the pub
+ * @returns {string} HTML markup
+ */
 function voteControlsHTML(pub, activePlayer, claimedBy) {
   if (activePlayer.id === claimedBy.id) {
     return [
@@ -717,6 +1089,11 @@ function voteControlsHTML(pub, activePlayer, claimedBy) {
   ].join("");
 }
 
+/**
+ * Builds the full interactive game container for a map popup.
+ * @param {Object} pub - Pub object
+ * @returns {string} HTML markup
+ */
 function claimControlsHTML(pub) {
   const activePlayer = getActivePlayer();
   const claimedBy = getClaimPlayer(pub.id);
@@ -742,12 +1119,99 @@ function claimControlsHTML(pub) {
     '</div>',
     validationStateHTML(pub),
     voteControlsHTML(pub, activePlayer, claimedBy),
-    // Suggerimento UX: mostra quante approvazioni mancano (se non validato)
     (isClaimValidated(pub.id) ? '' : ('<div class="popup-detail">Serve l\'approvazione di ' + approvalsNeeded(pub.id) + ' giocatori per validare.</div>')),
     '</div>'
   ].join("");
 }
 
+/**
+ * Generates the full HTML markup for a Leaflet map marker popup.
+ * @param {Object} pub - Pub object
+ * @returns {string} HTML markup
+ */
+function popupHTML(pub) {
+  const address = pub.fullAddress || [pub.street, pub.locality, pub.region, pub.postcode].filter(Boolean).join(", ");
+  const phone = pub.telephone ? '<div class="popup-phone">' + escapeHTML(pub.telephone) + '</div>' : "";
+  const link = pub.url
+    ? '<a class="popup-link" href="' + escapeAttr(pub.url) + '" target="_blank" rel="noopener">Apri pagina pub</a>'
+    : "";
+
+  return [
+    '<div class="popup-title">' + escapeHTML(pub.name) + '</div>',
+    '<div class="popup-address">' + escapeHTML(address) + '</div>',
+    distanceHTML(pub, "popup-distance"),
+    phone,
+    link,
+    claimControlsHTML(pub)
+  ].join("");
+}
+
+/**
+ * Builds the status pill HTML for a pub card in the sidebar.
+ * @param {Object} pub - Pub object
+ * @param {Player|null} claimedBy - Claimant player or null
+ * @returns {string} HTML markup
+ */
+function resultStateHTML(pub, claimedBy) {
+  if (!claimedBy) return '<div class="card-state">Libero</div>';
+
+  const summary = getVoteSummary(pub.id);
+  const total = summary.eligibleVotersCount || summary.requiredRejections || 0;
+
+  if (isClaimValidated(pub.id)) {
+    return '<div class="card-state claimed" style="' + claimStyleVars(claimedBy) + '">Validato</div>';
+  }
+
+  if (summary.approvals.length) {
+    return '<div class="card-state partial" style="' + claimStyleVars(claimedBy) + '">Parziale ' + summary.approvals.length + '/' + total + '</div>';
+  }
+
+  if (summary.rejections.length) {
+    return '<div class="card-state rejected">Contestato ' + summary.rejections.length + '/' + total + '</div>';
+  }
+
+  return '<div class="card-state pending">Attesa 0/' + total + '</div>';
+}
+
+/**
+ * Builds the textual subtitle description for a claimed pub card in the sidebar.
+ * @param {Object} pub - Pub object
+ * @param {Player} claimedBy - Claimant player
+ * @returns {string} HTML markup
+ */
+function resultOwnerHTML(pub, claimedBy) {
+  const summary = getVoteSummary(pub.id);
+  const pending = playerNamesText(summary.pending);
+  const approvals = playerNamesText(summary.approvals);
+  const rejections = playerNamesText(summary.rejections);
+  let text = "Segnato da " + claimedBy.name;
+
+  if (isClaimValidated(pub.id)) {
+    text = "Validato per " + claimedBy.name + (approvals ? " da " + approvals : "");
+  } else if (summary.approvals.length) {
+    const needed = approvalsNeeded(pub.id);
+    text = "Parzialmente validato da " + approvals + " per " + claimedBy.name;
+    if (needed > 0) text += ". Mancano " + needed + (needed === 1 ? " approvazione" : " approvazioni");
+  } else if (summary.rejections.length) {
+    text = "Contestato da " + rejections + " per " + claimedBy.name;
+  }
+
+  if (pending) {
+    text += ". " + (summary.pending.length === 1 ? "Manca " : "Mancano ") + pending;
+  }
+
+  return '<div class="card-owner" style="' + claimStyleVars(claimedBy) + '">' + escapeHTML(text) + '</div>';
+}
+
+/* ==========================================================================
+   13. JDW WordPress REST API Ingestion & Deduplication
+   ========================================================================== */
+
+/**
+ * Constructs the paginated API URL for the Wetherspoon WordPress REST endpoint.
+ * @param {number} page - Page number (1-indexed)
+ * @returns {string} URL string
+ */
 function apiURL(page) {
   const url = new URL(PUBS_API_URL);
   url.searchParams.set("per_page", String(PUBS_API_PAGE_SIZE));
@@ -758,6 +1222,11 @@ function apiURL(page) {
   return url.toString();
 }
 
+/**
+ * Fetches a single page of pub records from the WordPress REST API.
+ * @param {number} page - Page number to fetch
+ * @returns {Promise<{data: Array<Object>, totalPages: number}>} Response data and total pages header
+ */
 async function fetchAPIPubsPage(page) {
   const response = await fetch(apiURL(page), { cache: "no-store" });
   if (!response.ok) throw new Error("HTTP " + response.status);
@@ -771,7 +1240,11 @@ async function fetchAPIPubsPage(page) {
   };
 }
 
-// Converte la risposta Wetherspoon nel formato più piccolo usato dal gioco.
+/**
+ * Converts a raw WordPress REST API pub item into the normalized application format.
+ * @param {Object} apiPub - Raw WordPress post JSON object
+ * @returns {Object} Normalized pub object with latitude, longitude, and address strings
+ */
 function normalizeAPIPub(apiPub) {
   const acf = apiPub.acf || {};
   const stableId = acf.jdw_pub_id ? "jdw-" + acf.jdw_pub_id : "wp-" + apiPub.id;
@@ -797,16 +1270,31 @@ function normalizeAPIPub(apiPub) {
   };
 }
 
+/**
+ * Checks whether a pub slug is an auto-incremented duplicate copy (e.g. 'moon-and-spoon-2').
+ * @param {Object} pub - Pub object
+ * @returns {boolean} True if slug ends with -<digits>
+ */
 function isCopySlug(pub) {
   return /-\d+$/.test(pub.slug || "");
 }
 
+/**
+ * Selects the preferred canonical pub between two duplicates.
+ * @param {Object} existingPub - Previously registered pub
+ * @param {Object} candidatePub - Newly encountered pub with same ID
+ * @returns {Object} Preferred pub object
+ */
 function preferPub(existingPub, candidatePub) {
   if (isCopySlug(existingPub) && !isCopySlug(candidatePub)) return candidatePub;
   return existingPub;
 }
 
-// L'API può esporre duplicati con lo stesso jdw_pub_id: ne teniamo uno solo.
+/**
+ * Deduplicates pubs sharing the same internal jdw_pub_id.
+ * @param {Array<Object>} pubsToDedupe - Raw normalized list of pubs
+ * @returns {Array<Object>} Unique list of pubs
+ */
 function dedupePubs(pubsToDedupe) {
   const byId = new Map();
   pubsToDedupe.forEach(pub => {
@@ -816,6 +1304,11 @@ function dedupePubs(pubsToDedupe) {
   return Array.from(byId.values());
 }
 
+/**
+ * Reads cached pub data from browser localStorage.
+ * @param {Object} [options={}] - Options (e.g. { allowStale: true })
+ * @returns {{pubs: Array<Object>, duplicateCount: number, savedAt: number}|null} Cached payload or null
+ */
 function readPubsCache(options = {}) {
   try {
     const cache = JSON.parse(localStorage.getItem(PUBS_CACHE_STORAGE_KEY) || "null");
@@ -843,19 +1336,28 @@ function readPubsCache(options = {}) {
       savedAt: cache.savedAt
     };
   } catch (error) {
-    console.warn("Cache pub non leggibile", error);
+    console.warn("Could not read local pubs cache", error);
     return null;
   }
 }
 
+/**
+ * Saves fetched pub payload into browser localStorage.
+ * @param {Object} payload - Serialized cache object
+ */
 function savePubsCache(payload) {
   try {
     localStorage.setItem(PUBS_CACHE_STORAGE_KEY, JSON.stringify(payload));
   } catch (error) {
-    console.warn("Cache pub non salvata", error);
+    console.warn("Could not save local pubs cache", error);
   }
 }
 
+/**
+ * Formats elapsed time since cache was saved into human-readable Italian string.
+ * @param {number} savedAt - Timestamp in milliseconds
+ * @returns {string} Relative age string (e.g. "aggiornata 5 min fa")
+ */
 function formatCacheAge(savedAt) {
   const ageMs = Math.max(Date.now() - savedAt, 0);
   const minutes = Math.round(ageMs / 60000);
@@ -869,6 +1371,10 @@ function formatCacheAge(savedAt) {
   return "aggiornata " + days + " g fa";
 }
 
+/**
+ * Fetches all pages of pubs from the live WordPress REST API in parallel.
+ * @returns {Promise<{pubs: Array<Object>, duplicateCount: number, savedAt: number}>} Payload
+ */
 async function fetchPubsFromAPI() {
   const firstPage = await fetchAPIPubsPage(1);
   const totalPages = Math.max(firstPage.totalPages, 1);
@@ -881,7 +1387,7 @@ async function fetchPubsFromAPI() {
   const remainingResults = await Promise.all(remainingPages);
   const data = [firstPage, ...remainingResults].flatMap(result => result.data);
 
-  if (!data.length) throw new Error("API senza pub");
+  if (!data.length) throw new Error("API without pubs");
 
   const normalizedPubs = data
     .map(normalizeAPIPub)
@@ -895,12 +1401,21 @@ async function fetchPubsFromAPI() {
   };
 }
 
+/**
+ * Updates loading state and UI buttons during pub data fetching.
+ * @param {boolean} value - True if loading
+ */
 function setPubsLoading(value) {
   isLoadingPubs = value;
   els.refreshDataBtn.textContent = value ? "Aggiorno..." : "Aggiorna dati";
   updateResultSummary();
 }
 
+/**
+ * Orchestrates pub loading from cache or live API, synchronizes claims with Supabase,
+ * and updates map markers and results.
+ * @param {Object} [options={}] - Options (e.g. { forceRefresh: true })
+ */
 async function loadPubsFromAPI(options = {}) {
   const forceRefresh = options.forceRefresh === true;
   let loadedFromCache = false;
@@ -921,7 +1436,7 @@ async function loadPubsFromAPI(options = {}) {
         const staleCache = readPubsCache({ allowStale: true });
         if (!staleCache) throw error;
 
-        console.warn("API pub non raggiungibile, uso cache locale", error);
+        console.warn("API unreachable, falling back to stale cache", error);
         pubPayload = staleCache;
         loadedFromCache = true;
         loadedFromStaleCache = true;
@@ -958,23 +1473,13 @@ async function loadPubsFromAPI(options = {}) {
   }
 }
 
-function popupHTML(pub) {
-  const address = pub.fullAddress || [pub.street, pub.locality, pub.region, pub.postcode].filter(Boolean).join(", ");
-  const phone = pub.telephone ? '<div class="popup-phone">' + escapeHTML(pub.telephone) + '</div>' : "";
-  const link = pub.url
-    ? '<a class="popup-link" href="' + escapeAttr(pub.url) + '" target="_blank" rel="noopener">Apri pagina pub</a>'
-    : "";
+/* ==========================================================================
+   14. Map Layer & Results List View Rendering
+   ========================================================================== */
 
-  return [
-    '<div class="popup-title">' + escapeHTML(pub.name) + '</div>',
-    '<div class="popup-address">' + escapeHTML(address) + '</div>',
-    distanceHTML(pub, "popup-distance"),
-    phone,
-    link,
-    claimControlsHTML(pub)
-  ].join("");
-}
-
+/**
+ * Re-renders all Leaflet circle markers on the map for the currently filtered pubs.
+ */
 function renderMarkers() {
   markersLayer.clearLayers();
   markerById.clear();
@@ -991,6 +1496,9 @@ function renderMarkers() {
   });
 }
 
+/**
+ * Renders the filtered pub cards into the sidebar results container.
+ */
 function renderResults() {
   updateResultSummary();
 
@@ -1041,57 +1549,19 @@ function renderResults() {
   }
 }
 
-function resultStateHTML(pub, claimedBy) {
-  if (!claimedBy) return '<div class="card-state">Libero</div>';
-
-  const summary = getVoteSummary(pub.id);
-  const total = summary.eligibleVotersCount || summary.requiredRejections || 0;
-
-  if (isClaimValidated(pub.id)) {
-    return '<div class="card-state claimed" style="' + claimStyleVars(claimedBy) + '">Validato</div>';
-  }
-
-  if (summary.approvals.length) {
-    return '<div class="card-state partial" style="' + claimStyleVars(claimedBy) + '">Parziale ' + summary.approvals.length + '/' + total + '</div>';
-  }
-
-  if (summary.rejections.length) {
-    return '<div class="card-state rejected">Contestato ' + summary.rejections.length + '/' + total + '</div>';
-  }
-
-  return '<div class="card-state pending">Attesa 0/' + total + '</div>';
-}
-
-function resultOwnerHTML(pub, claimedBy) {
-  const summary = getVoteSummary(pub.id);
-  const pending = playerNamesText(summary.pending);
-  const approvals = playerNamesText(summary.approvals);
-  const rejections = playerNamesText(summary.rejections);
-  let text = "Segnato da " + claimedBy.name;
-
-  if (isClaimValidated(pub.id)) {
-    text = "Validato per " + claimedBy.name + (approvals ? " da " + approvals : "");
-  } else if (summary.approvals.length) {
-    const needed = approvalsNeeded(pub.id);
-    text = "Parzialmente validato da " + approvals + " per " + claimedBy.name;
-    if (needed > 0) text += ". Mancano " + needed + (needed === 1 ? " approvazione" : " approvazioni");
-  } else if (summary.rejections.length) {
-    text = "Contestato da " + rejections + " per " + claimedBy.name;
-  }
-
-  if (pending) {
-    text += ". " + (summary.pending.length === 1 ? "Manca " : "Mancano ") + pending;
-  }
-
-  return '<div class="card-owner" style="' + claimStyleVars(claimedBy) + '">' + escapeHTML(text) + '</div>';
-}
-
+/**
+ * Performs a complete view re-render (markers, results list, and sidebar counters).
+ */
 function render() {
   renderMarkers();
   renderResults();
   updateSidebarControls();
 }
 
+/**
+ * Filters and sorts pubs according to active search query, category filter, and GPS proximity.
+ * @param {Object} [options={}] - Options (e.g. { fit: false })
+ */
 function filterPubs(options = {}) {
   const query = getSearchQuery();
   filteredPubs = sortPubsByDistance(
@@ -1102,6 +1572,10 @@ function filterPubs(options = {}) {
   if (options.fit !== false) fitToVisible(false);
 }
 
+/**
+ * Fits the Leaflet map bounds to envelop all currently visible pubs.
+ * @param {boolean} [animate=true] - Whether to animate map zoom
+ */
 function fitToVisible(animate = true) {
   const pubsToFit = filteredPubs.length ? filteredPubs : pubs;
   if (!pubsToFit.length) return;
@@ -1109,16 +1583,34 @@ function fitToVisible(animate = true) {
   map.fitBounds(bounds, { padding: [40, 40], animate, maxZoom: 14 });
 }
 
+/* ==========================================================================
+   15. Device GPS Geolocation & Spatial Sorting Engine
+   ========================================================================== */
+
+/**
+ * Updates UI state during active GPS location acquisition.
+ * @param {boolean} value - True if locating
+ */
 function setLocating(value) {
   isLocating = value;
   els.nearMeBtn.textContent = value ? "Localizzo..." : "Vicino a me";
   updateResultSummary();
 }
 
+/**
+ * Safely extracts accuracy radius in meters from a GeolocationPosition object.
+ * @param {GeolocationPosition} position - Geolocation fix
+ * @returns {number} Accuracy in meters or Infinity
+ */
 function positionAccuracy(position) {
   return Number.isFinite(position.coords.accuracy) ? position.coords.accuracy : Infinity;
 }
 
+/**
+ * Acquires the user's high-accuracy GPS position using navigator.geolocation.watchPosition.
+ * Automatically resolves when accuracy <= 25m or on timeout fallback.
+ * @returns {Promise<GeolocationPosition>} Best resolved position
+ */
 function getCurrentGPSPosition() {
   return new Promise((resolve, reject) => {
     let bestPosition = null;
@@ -1180,10 +1672,23 @@ function getCurrentGPSPosition() {
   });
 }
 
+/**
+ * Converts degrees to radians.
+ * @param {number} degrees - Angle in degrees
+ * @returns {number} Angle in radians
+ */
 function toRadians(degrees) {
   return degrees * Math.PI / 180;
 }
 
+/**
+ * Calculates great-circle distance between two geographical points using the Haversine formula.
+ * @param {number} fromLat - Starting latitude
+ * @param {number} fromLng - Starting longitude
+ * @param {number} toLat - Destination latitude
+ * @param {number} toLng - Destination longitude
+ * @returns {number} Distance in meters
+ */
 function distanceMeters(fromLat, fromLng, toLat, toLng) {
   const fromRadians = toRadians(fromLat);
   const toRadiansValue = toRadians(toLat);
@@ -1195,6 +1700,11 @@ function distanceMeters(fromLat, fromLng, toLat, toLng) {
   return 2 * EARTH_RADIUS_METERS * Math.atan2(Math.sqrt(halfChord), Math.sqrt(1 - halfChord));
 }
 
+/**
+ * Finds the closest pub in the loaded dataset relative to given coordinates.
+ * @param {{latitude: number, longitude: number}} coords - Target coordinates
+ * @returns {{pub: Object, distanceMeters: number}|null} Nearest pub and distance
+ */
 function findNearestPub(coords) {
   return pubs.reduce((nearest, pub) => {
     const distance = distanceMeters(coords.latitude, coords.longitude, pub.lat, pub.lng);
@@ -1206,6 +1716,11 @@ function findNearestPub(coords) {
   }, null);
 }
 
+/**
+ * Formats a distance in meters to a localized human-readable string (m or km).
+ * @param {number} meters - Distance in meters
+ * @returns {string} Formatted distance (e.g. "450 m" or "12,4 km")
+ */
 function formatDistance(meters) {
   if (meters < 1000) return Math.round(meters) + " m";
   const value = meters / 1000;
@@ -1215,6 +1730,10 @@ function formatDistance(meters) {
   return formatter.format(value) + " km";
 }
 
+/**
+ * Caches the user's latest GPS position for proximity calculations.
+ * @param {GeolocationPosition} position - Geolocation fix
+ */
 function setLastUserPosition(position) {
   lastUserCoords = {
     latitude: position.coords.latitude,
@@ -1224,11 +1743,21 @@ function setLastUserPosition(position) {
   };
 }
 
+/**
+ * Calculates distance between a pub and the user's last recorded GPS position.
+ * @param {Object} pub - Pub object
+ * @returns {number|null} Distance in meters or null if user position is unknown
+ */
 function distanceFromUser(pub) {
   if (!lastUserCoords) return null;
   return distanceMeters(lastUserCoords.latitude, lastUserCoords.longitude, pub.lat, pub.lng);
 }
 
+/**
+ * Sorts an array of pubs by ascending distance from the user's GPS position.
+ * @param {Array<Object>} pubsToSort - Array of pub objects
+ * @returns {Array<Object>} Sorted array
+ */
 function sortPubsByDistance(pubsToSort) {
   if (!lastUserCoords) return pubsToSort;
 
@@ -1239,12 +1768,23 @@ function sortPubsByDistance(pubsToSort) {
   });
 }
 
+/**
+ * Builds the HTML string displaying the user distance badge.
+ * @param {Object} pub - Pub object
+ * @param {string} className - CSS class name
+ * @returns {string} HTML markup
+ */
 function distanceHTML(pub, className) {
   const distance = distanceFromUser(pub);
   if (!Number.isFinite(distance)) return "";
   return '<div class="' + className + '">Distanza da te: ' + escapeHTML(formatDistance(distance)) + '</div>';
 }
 
+/**
+ * Clears search and category filters if necessary to ensure a specific pub is visible.
+ * @param {string} pubId - Pub ID
+ * @returns {boolean} True if filters were reset
+ */
 function ensurePubVisible(pubId) {
   if (filteredPubs.some(pub => pub.id === pubId)) return false;
 
@@ -1255,6 +1795,10 @@ function ensurePubVisible(pubId) {
   return true;
 }
 
+/**
+ * Renders the user's GPS position marker and accuracy circle on the Leaflet map.
+ * @param {GeolocationPosition} position - Geolocation fix
+ */
 function renderUserLocation(position) {
   const coords = position.coords;
   const latLng = [coords.latitude, coords.longitude];
@@ -1278,6 +1822,11 @@ function renderUserLocation(position) {
   }).addTo(userLocationLayer).bindTooltip("La tua posizione GPS");
 }
 
+/**
+ * Focuses and animates the map to the nearest pub relative to the user's GPS fix.
+ * @param {{pub: Object, distanceMeters: number}} nearest - Nearest pub object
+ * @param {GeolocationPosition} position - Geolocation fix
+ */
 function focusNearestPubFromGPS(nearest, position) {
   const pub = nearest.pub;
   const marker = markerById.get(pub.id);
@@ -1300,11 +1849,20 @@ function focusNearestPubFromGPS(nearest, position) {
   if (marker) marker.openPopup();
 }
 
+/**
+ * Generates an informative error message when Geolocation API is unavailable in current context.
+ * @returns {string} Error text
+ */
 function geolocationUnavailableMessage() {
   const secureContextHint = window.isSecureContext ? "" : " Apri la pagina da HTTPS o localhost per abilitarlo.";
   return "GPS non disponibile in questo browser." + secureContextHint;
 }
 
+/**
+ * Maps standard GeolocationPositionError codes to user-facing Italian error messages.
+ * @param {GeolocationPositionError} error - Geolocation error
+ * @returns {string} Human-readable error message
+ */
 function geolocationErrorMessage(error) {
   if (error && error.code === GEOLOCATION_ERROR.PERMISSION_DENIED) {
     return "Accesso GPS negato. Consenti la posizione e riprova.";
@@ -1321,6 +1879,9 @@ function geolocationErrorMessage(error) {
   return "Non riesco a leggere la posizione GPS. Mostro i risultati visibili.";
 }
 
+/**
+ * Initiates the "Vicino a me" (Near me) GPS centering flow.
+ */
 async function centerMapFromGPS() {
   if (!pubs.length) return;
   userLocationLayer.clearLayers();
@@ -1369,6 +1930,14 @@ async function centerMapFromGPS() {
   }
 }
 
+/* ==========================================================================
+   16. Interactive Focus, String Sanitization & Service Worker Registration
+   ========================================================================== */
+
+/**
+ * Centers the map on a given pub ID, opens its popup, and collapses mobile bottom-sheet.
+ * @param {string|number} id - Unique pub ID
+ */
 function focusPub(id) {
   const key = String(id);
   const pub = pubs.find(item => item.id === key);
@@ -1382,17 +1951,30 @@ function focusPub(id) {
   if (isMobileSheetLayout()) setMobileSheetExpanded(false);
 }
 
+/**
+ * Scrolls the currently selected pub card into view in the sidebar.
+ */
 function scrollSelectedResult() {
   const selectedCard = els.results.querySelector(".card.is-selected");
   if (!selectedCard) return;
   selectedCard.scrollIntoView({ block: "nearest" });
 }
 
+/**
+ * Parses an HTML string and returns stripped plain text.
+ * @param {string} value - HTML string
+ * @returns {string} Plain text
+ */
 function htmlToText(value) {
   const doc = new DOMParser().parseFromString(String(value || ""), "text/html");
   return doc.body.textContent || "";
 }
 
+/**
+ * Sanitizes unsafe characters for safe inclusion in HTML body text.
+ * @param {string} value - Raw string
+ * @returns {string} Escaped HTML string
+ */
 function escapeHTML(value) {
   return String(value || "")
     .replaceAll("&", "&amp;")
@@ -1402,21 +1984,32 @@ function escapeHTML(value) {
     .replaceAll("'", "&#039;");
 }
 
+/**
+ * Sanitizes unsafe characters for inclusion in HTML attribute values.
+ * @param {string} value - Raw string
+ * @returns {string} Escaped attribute string
+ */
 function escapeAttr(value) {
   return escapeHTML(value).replaceAll("`", "&#096;");
 }
 
+/**
+ * Registers the Service Worker for Progressive Web App (PWA) offline capabilities.
+ */
 function registerServiceWorker() {
   if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
 
   window.addEventListener("load", () => {
     navigator.serviceWorker.register("sw.js").catch(error => {
-      console.warn("Service worker non registrato", error);
+      console.warn("Service worker registration failed", error);
     });
   });
 }
 
-// Eventi UI: giocatori, ricerca, mappa e azioni nei popup.
+/* ==========================================================================
+   17. UI Event Listeners & Application Bootstrap
+   ========================================================================== */
+
 els.sheetToggleBtn.addEventListener("click", event => {
   event.stopPropagation();
   toggleMobileSheet();
@@ -1488,3 +2081,4 @@ try {
   console.error(error);
   setStatus("Errore iniziale nello script. Controlla la console del browser.", "bad");
 }
+

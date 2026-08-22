@@ -7,7 +7,7 @@
   <title>Wetherspoon Pub Race</title>
   <link rel="manifest" href="manifest.json" />
 
-  <!-- Leaflet fornisce la mappa interattiva basata su OpenStreetMap. -->
+  <!-- Leaflet CSS: interactive mapping engine based on OpenStreetMap -->
   <link
     rel="stylesheet"
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
@@ -16,26 +16,30 @@
   />
   <link rel="stylesheet" href="styles.css" />
 
+  <!-- Leaflet JavaScript library -->
   <script
     src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
     integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
     crossorigin=""
   ></script>
-  <!-- Supabase e configurazione cloud sono opzionali: se disattivati resta localStorage. -->
+  <!-- Supabase client library and cloud configuration (optional; falls back to localStorage if disabled) -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="cloud-config.js"></script>
+  <!-- Application entry point -->
   <script src="app.js" defer></script>
 </head>
 <body>
   <main class="app">
-    <!-- Sidebar: stato, giocatori, ricerca e risultati. -->
+    <!-- Sidebar: Game status, active player selection, filters, search bar, and pub list -->
     <aside id="sidebar">
+      <!-- Mobile bottom-sheet draggable header bar -->
       <div id="mobileSheetBar" class="mobile-sheet-bar">
         <span class="sheet-grip" aria-hidden="true"></span>
         <strong>Pub e filtri</strong>
         <button id="sheetToggleBtn" class="secondary" type="button" aria-controls="sidebar" aria-expanded="true">Mappa</button>
       </div>
 
+      <!-- Application brand header -->
       <div class="brand">
         <div class="logo">JDW</div>
         <div>
@@ -44,6 +48,7 @@
         </div>
       </div>
 
+      <!-- System status and live API refresh panel -->
       <div class="panel status-panel">
         <div id="status" class="status" role="status" aria-live="polite">
           <span id="statusDot" class="dot"></span>
@@ -52,16 +57,19 @@
         <button id="refreshDataBtn" class="secondary refresh-data" type="button">Aggiorna dati</button>
       </div>
 
+      <!-- Active player selector -->
       <div class="panel">
         <label>Giocatore attivo</label>
         <div id="playerPicker" class="player-picker"></div>
       </div>
 
+      <!-- Pub category filters -->
       <div class="panel filters-panel">
         <label>Vista</label>
         <div id="filterTabs" class="filter-tabs" role="group" aria-label="Filtro pub"></div>
       </div>
 
+      <!-- Search controls and action buttons -->
       <div class="panel search-panel">
         <div class="panel-heading">
           <label for="searchInput">Ricerca pub</label>
@@ -75,13 +83,15 @@
         </div>
       </div>
 
-      <!-- Lista popolata dinamicamente dopo il caricamento dell'API. -->
+      <!-- Dynamic list of filtered pub cards -->
       <div id="results" class="results" aria-label="Risultati pub">
         <div class="empty">Caricamento dati in corso...</div>
       </div>
     </aside>
 
+    <!-- Interactive Leaflet map container -->
     <section id="map" aria-label="Mappa interattiva dei pub"></section>
   </main>
 </body>
 </html>
+

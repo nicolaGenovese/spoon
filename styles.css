@@ -173,7 +173,7 @@ input[type="file"] {
   border: 1px solid var(--line);
   border-radius: var(--radius);
   padding: 11px 12px;
-  background: #ffffff;
+  background: var(--panel);
   color: var(--text);
   font: inherit;
   outline: none;
@@ -403,7 +403,7 @@ input:focus-visible,
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: #ffffff;
+  background: var(--panel);
   cursor: pointer;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
 }
@@ -459,6 +459,22 @@ input:focus-visible,
   line-height: 1.35;
 }
 
+.card-proof {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1.2;
+}
+
 .card-distance {
   color: var(--focus);
   font-size: 12px;
@@ -484,7 +500,7 @@ input:focus-visible,
 }
 
 .card-state.claimed {
-  background: color-mix(in srgb, var(--claim-color) 14%, #ffffff);
+  background: color-mix(in srgb, var(--claim-color) 14%, var(--panel));
   color: var(--claim-color);
 }
 
@@ -525,6 +541,12 @@ input:focus-visible,
   margin: 14px;
   color: var(--text);
   font: 14px/1.4 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.leaflet-popup-content-wrapper,
+.leaflet-popup-tip {
+  background: var(--panel);
+  color: var(--text);
 }
 
 .hint {
@@ -574,6 +596,61 @@ input:focus-visible,
   margin-top: 10px;
   padding-top: 10px;
   border-top: 1px solid var(--line);
+}
+
+.popup-proof-upload {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 10px;
+}
+
+.popup-proof-upload label {
+  margin: 0;
+}
+
+.popup-proof-input {
+  min-height: 38px;
+  padding: 8px;
+  font-size: 12px;
+}
+
+.popup-proof-hint,
+.popup-proof-time,
+.popup-proof-missing {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.popup-proof-card {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 10px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.popup-proof-title {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 850;
+}
+
+.popup-proof-link {
+  display: block;
+  margin: 0;
+}
+
+.popup-proof-image {
+  display: block;
+  width: 100%;
+  max-height: 160px;
+  object-fit: cover;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-strong);
 }
 
 .popup-state {
@@ -1241,4 +1318,3 @@ input:focus-visible,
   border-radius: 6px;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.2);
 }
-

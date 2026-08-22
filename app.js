@@ -30,9 +30,14 @@ const CLOUD_TABLE = CLOUD_CONFIG.table || "pub_claims";
 /** @type {string} Target Supabase table name for peer validation votes */
 const CLOUD_VOTES_TABLE = CLOUD_CONFIG.votesTable || "pub_claim_votes";
 
+/** @type {string} Target Supabase Storage bucket for visit proof photos */
+const CLOUD_PROOF_PHOTO_BUCKET = CLOUD_CONFIG.proofPhotoBucket || "pub-visit-proofs";
+
 /* LocalStorage Keys for offline-first persistence */
 const CLAIMS_STORAGE_KEY = "wetherspoonPubRace.claims.api.v1";
 const CLAIM_VOTES_STORAGE_KEY = "wetherspoonPubRace.claimVotes.api.v1";
+const CLAIM_PROOFS_STORAGE_KEY = "wetherspoonPubRace.claimProofs.api.v1";
+const CLAIM_PROOF_NOTIFICATIONS_STORAGE_KEY = "wetherspoonPubRace.claimProofNotifications.api.v1";
 const ACTIVE_PLAYER_STORAGE_KEY = "wetherspoonPubRace.activePlayer.v1";
 const ACTIVE_FILTER_STORAGE_KEY = "wetherspoonPubRace.activeFilter.v1";
 const PUBS_CACHE_STORAGE_KEY = "wetherspoonPubRace.pubs.cache.v1";
@@ -45,6 +50,12 @@ const PUBS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** @type {number} Geofencing threshold in meters for physical check-in */
 const GEOFENCE_RADIUS_METERS = 200;
+
+/** @type {number} Maximum accepted proof photo size in bytes (6 MB) */
+const PROOF_PHOTO_MAX_BYTES = 6 * 1024 * 1024;
+
+/** @type {number} Initial notification lookback window for first-time clients */
+const CLAIM_NOTIFICATION_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * @typedef {Object} Player
@@ -170,6 +181,12 @@ let claims = loadClaims();
 /** @type {Object<string, Object<string, string>>} Dictionary mapping pub ID -> { voterId: 'approve'|'reject' } */
 let claimVotes = loadClaimVotes();
 
+/** @type {Object<string, Object>} Dictionary mapping pub ID -> proof photo metadata */
+let claimProofs = loadClaimProofs();
+
+/** @type {Object<string, number>} Last seen proof notification timestamp by player ID */
+let claimProofNotificationState = loadClaimProofNotificationState();
+
 /** @type {Array<Object>} Queue of offline mutations pending synchronization with Supabase */
 let syncQueue = loadSyncQueue();
 
@@ -187,6 +204,9 @@ let cloudClient = null;
 
 /** @type {Object|null} Realtime channel subscription reference */
 let realtimeChannel = null;
+
+/** @type {boolean} True when Supabase claim proof columns are available */
+let proofPhotoCloudReady = true;
 
 /** @type {string} Currently highlighted pub ID */
 let selectedPubId = "";
@@ -626,7 +646,7 @@ async function processOfflineSyncQueue() {
   for (const item of queueToProcess) {
     let ok = false;
     if (item.type === "claim") {
-      ok = await insertCloudClaim(item.pubId, item.playerId, true);
+      ok = await insertCloudClaim(item.pubId, item.playerId, item.proof || null, true);
     } else if (item.type === "unclaim") {
       ok = await deleteCloudClaim(item.pubId, item.playerId, true);
     } else if (item.type === "vote") {
@@ -674,22 +694,32 @@ function handleRealtimeClaimChange(payload) {
   const { eventType, new: newRow, old: oldRow } = payload;
   if (eventType === "INSERT" || eventType === "UPDATE") {
     if (newRow && newRow.pub_id && PLAYER_BY_ID.has(newRow.player_id)) {
-      claims[String(newRow.pub_id)] = newRow.player_id;
+      const pubId = String(newRow.pub_id);
+      claims[pubId] = newRow.player_id;
+      syncClaimProofFromRow(newRow);
       const player = getPlayer(newRow.player_id);
-      const pub = pubs.find(p => p.id === String(newRow.pub_id));
+      const pub = pubs.find(p => p.id === pubId);
       const pubName = pub ? pub.name : "un pub";
       if (player && player.id !== activePlayerId) {
-        showToast(`${player.name} ha segnato ${pubName}!`, "good", "🍻");
+        const proof = getClaimProof(pubId);
+        if (proof) {
+          markClaimProofNotificationsSeen(activePlayerId, proofTimestampMs(proof) || Date.now());
+          showToast(`${player.name} ha caricato una prova per ${pubName}!`, "good", "📷");
+        } else {
+          showToast(`${player.name} ha segnato ${pubName}!`, "good", "🍻");
+        }
       }
     }
   } else if (eventType === "DELETE") {
     if (oldRow && oldRow.pub_id) {
       delete claims[String(oldRow.pub_id)];
       delete claimVotes[String(oldRow.pub_id)];
+      delete claimProofs[String(oldRow.pub_id)];
     }
   }
   saveClaims();
   saveClaimVotes();
+  saveClaimProofs();
   render();
 }
 
@@ -719,8 +749,10 @@ function handleRealtimeVoteChange(payload) {
     if (shouldCancelClaim(pubId)) {
       delete claims[pubId];
       delete claimVotes[pubId];
+      delete claimProofs[pubId];
       saveClaims();
       saveClaimVotes();
+      saveClaimProofs();
     }
   }
   render();
@@ -793,6 +825,60 @@ function saveClaimVotes() {
 }
 
 /**
+ * Loads locally cached proof photo metadata.
+ * @returns {Object<string, Object>} Dictionary mapping pubId -> proof metadata
+ */
+function loadClaimProofs() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(CLAIM_PROOFS_STORAGE_KEY) || "{}");
+    return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+  } catch (error) {
+    console.warn("Could not load local proof photos", error);
+    return {};
+  }
+}
+
+/**
+ * Persists locally cached proof photo metadata.
+ */
+function saveClaimProofs() {
+  localStorage.setItem(CLAIM_PROOFS_STORAGE_KEY, JSON.stringify(claimProofs));
+}
+
+/**
+ * Loads per-player last-seen timestamps for proof notifications.
+ * @returns {Object<string, number>} Dictionary mapping playerId -> timestamp in ms
+ */
+function loadClaimProofNotificationState() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(CLAIM_PROOF_NOTIFICATIONS_STORAGE_KEY) || "{}");
+    return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+  } catch (error) {
+    console.warn("Could not load proof notification state", error);
+    return {};
+  }
+}
+
+/**
+ * Persists per-player last-seen timestamps for proof notifications.
+ */
+function saveClaimProofNotificationState() {
+  localStorage.setItem(CLAIM_PROOF_NOTIFICATIONS_STORAGE_KEY, JSON.stringify(claimProofNotificationState));
+}
+
+/**
+ * Marks proof notifications as seen up to a timestamp for a player.
+ * @param {string} playerId - Player ID
+ * @param {number} timestampMs - Seen timestamp in milliseconds
+ */
+function markClaimProofNotificationsSeen(playerId, timestampMs) {
+  if (!PLAYER_BY_ID.has(playerId) || !Number.isFinite(timestampMs)) return;
+  const current = Number(claimProofNotificationState[playerId] || 0);
+  claimProofNotificationState[playerId] = Math.max(current, timestampMs);
+  saveClaimProofNotificationState();
+}
+
+/**
  * Converts Supabase database rows into the internal claims dictionary format.
  * @param {Array<{pub_id: string, player_id: string}>} rows - Raw rows from Supabase
  * @returns {Object<string, string>} Sanitized claims map
@@ -803,6 +889,55 @@ function rowsToClaims(rows) {
       .filter(row => row.pub_id && PLAYER_BY_ID.has(row.player_id))
       .map(row => [String(row.pub_id), row.player_id])
   );
+}
+
+/**
+ * Normalizes proof metadata from a Supabase pub_claims row.
+ * @param {Object} row - Raw claim row
+ * @returns {Object|null} Proof metadata or null when no proof exists
+ */
+function claimProofFromRow(row) {
+  if (!row || !row.pub_id || !PLAYER_BY_ID.has(row.player_id)) return null;
+
+  const photoPath = row.proof_photo_path || "";
+  const photoUrl = row.proof_photo_url || "";
+  if (!photoPath && !photoUrl) return null;
+
+  return {
+    playerId: row.player_id,
+    photoPath,
+    photoUrl,
+    uploadedAt: row.proof_uploaded_at || row.claimed_at || "",
+    claimedAt: row.claimed_at || ""
+  };
+}
+
+/**
+ * Updates local proof metadata from a single Supabase row.
+ * @param {Object} row - Raw claim row
+ */
+function syncClaimProofFromRow(row) {
+  const pubId = row && row.pub_id ? String(row.pub_id) : "";
+  if (!pubId) return;
+  const proof = claimProofFromRow(row);
+  if (proof) {
+    claimProofs[pubId] = proof;
+  } else {
+    delete claimProofs[pubId];
+  }
+}
+
+/**
+ * Converts Supabase claim rows into proof metadata indexed by pub ID.
+ * @param {Array<Object>} rows - Raw rows from Supabase
+ * @returns {Object<string, Object>} Sanitized proof map
+ */
+function rowsToClaimProofs(rows) {
+  return (rows || []).reduce((proofsByPub, row) => {
+    const proof = claimProofFromRow(row);
+    if (proof) proofsByPub[String(row.pub_id)] = proof;
+    return proofsByPub;
+  }, {});
 }
 
 /**
@@ -824,6 +959,80 @@ function rowsToClaimVotes(rows) {
 }
 
 /**
+ * Extracts a comparable timestamp from a proof row or normalized proof metadata.
+ * @param {Object} rowOrProof - Supabase row or proof metadata
+ * @returns {number} Timestamp in milliseconds or 0
+ */
+function proofTimestampMs(rowOrProof) {
+  const value = rowOrProof
+    ? (rowOrProof.proof_uploaded_at || rowOrProof.uploadedAt || rowOrProof.claimed_at || rowOrProof.claimedAt)
+    : "";
+  const timestamp = Date.parse(value || "");
+  return Number.isFinite(timestamp) ? timestamp : 0;
+}
+
+/**
+ * Builds notification rows from locally cached proof metadata.
+ * @returns {Array<Object>} Rows shaped like Supabase claim rows
+ */
+function proofNotificationRowsFromCache() {
+  return Object.entries(claimProofs).map(([pubId, proof]) => ({
+    pub_id: pubId,
+    player_id: proof.playerId || claims[pubId] || "",
+    proof_photo_path: proof.photoPath || "",
+    proof_photo_url: proof.photoUrl || "",
+    proof_uploaded_at: proof.uploadedAt || "",
+    claimed_at: proof.claimedAt || ""
+  }));
+}
+
+/**
+ * Shows in-app notifications for peer proof photos that appeared since last open.
+ * @param {Array<Object>} rows - Supabase claim rows
+ */
+function notifyNewPeerClaimProofs(rows) {
+  if (!Array.isArray(rows) || !PLAYER_BY_ID.has(activePlayerId)) return;
+
+  const now = Date.now();
+  const lastSeen = Number(claimProofNotificationState[activePlayerId] || 0);
+  const since = lastSeen || (now - CLAIM_NOTIFICATION_LOOKBACK_MS);
+  const proofRows = rows
+    .filter(row => {
+      if (!row || row.player_id === activePlayerId || !PLAYER_BY_ID.has(row.player_id)) return false;
+      if (!row.proof_photo_path && !row.proof_photo_url) return false;
+      return proofTimestampMs(row) > since;
+    })
+    .sort((a, b) => proofTimestampMs(a) - proofTimestampMs(b));
+
+  const maxKnownTimestamp = rows.reduce((maxValue, row) => {
+    if (!row || row.player_id === activePlayerId || (!row.proof_photo_path && !row.proof_photo_url)) {
+      return maxValue;
+    }
+    return Math.max(maxValue, proofTimestampMs(row));
+  }, 0);
+
+  if (!proofRows.length) {
+    markClaimProofNotificationsSeen(activePlayerId, Math.max(now, maxKnownTimestamp));
+    return;
+  }
+
+  proofRows.slice(0, 3).forEach(row => {
+    const player = getPlayer(row.player_id);
+    const pub = pubs.find(item => item.id === String(row.pub_id));
+    const playerName = player ? player.name : "Un giocatore";
+    const pubName = pub ? pub.name : "un pub";
+    showToast(`${playerName} ha caricato una prova per ${pubName}.`, "good", "📷");
+  });
+
+  if (proofRows.length > 3) {
+    showToast(`Ci sono ${proofRows.length - 3} altre nuove prove visita da controllare.`, "", "🔔");
+  }
+
+  const maxNewTimestamp = proofRows.reduce((maxValue, row) => Math.max(maxValue, proofTimestampMs(row)), 0);
+  markClaimProofNotificationsSeen(activePlayerId, Math.max(now, maxNewTimestamp));
+}
+
+/**
  * Fetches all claims and peer validation votes from Supabase and mirrors them into localStorage.
  * @returns {Promise<boolean>} True if cloud sync succeeded, false otherwise
  */
@@ -831,19 +1040,34 @@ async function loadCloudClaims() {
   const client = getCloudClient();
   if (!client) return false;
 
-  const [claimsResult, votesResult] = await Promise.all([
-    client.from(CLOUD_TABLE).select("pub_id,player_id"),
+  let [claimsResult, votesResult] = await Promise.all([
+    client.from(CLOUD_TABLE).select("pub_id,player_id,claimed_at,proof_photo_path,proof_photo_url,proof_uploaded_at"),
     client.from(CLOUD_VOTES_TABLE).select("pub_id,voter_id,vote")
   ]);
+
+  if (claimsResult.error) {
+    const fallbackClaimsResult = await client.from(CLOUD_TABLE).select("pub_id,player_id,claimed_at");
+    if (!fallbackClaimsResult.error) {
+      claimsResult = fallbackClaimsResult;
+      proofPhotoCloudReady = false;
+      console.warn("Cloud claims loaded without proof-photo columns. Run supabase-schema.sql to enable photo proofs.");
+    }
+  } else {
+    proofPhotoCloudReady = true;
+  }
 
   if (claimsResult.error || votesResult.error) {
     console.warn("Cloud claims could not be fetched", claimsResult.error || votesResult.error);
     return false;
   }
 
-  claims = rowsToClaims(claimsResult.data || []);
+  const claimRows = claimsResult.data || [];
+  notifyNewPeerClaimProofs(claimRows);
+  claims = rowsToClaims(claimRows);
+  claimProofs = rowsToClaimProofs(claimRows);
   claimVotes = rowsToClaimVotes(votesResult.data || []);
   saveClaims();
+  saveClaimProofs();
   saveClaimVotes();
   return true;
 }
@@ -852,27 +1076,45 @@ async function loadCloudClaims() {
  * Inserts a new pub visit claim into the Supabase database.
  * @param {string|number} pubId - Unique ID of the pub
  * @param {string} playerId - Player ID making the claim
+ * @param {Object|null} [proof=null] - Uploaded proof photo metadata
  * @param {boolean} [isReplay=false] - Whether this is a replay from offline queue
  * @returns {Promise<boolean>} True if inserted successfully, false on failure
  */
-async function insertCloudClaim(pubId, playerId, isReplay = false) {
+async function insertCloudClaim(pubId, playerId, proof = null, isReplay = false) {
+  if (typeof proof === "boolean") {
+    isReplay = proof;
+    proof = null;
+  }
+
   const client = getCloudClient();
   if (!client) return true;
 
   try {
+    const payload = {
+      pub_id: String(pubId),
+      player_id: playerId
+    };
+
+    if (proof) {
+      payload.proof_photo_path = proof.photoPath || "";
+      payload.proof_photo_url = proof.photoUrl || "";
+      payload.proof_uploaded_at = proof.uploadedAt || new Date().toISOString();
+    }
+
     const { error } = await client
       .from(CLOUD_TABLE)
-      .insert({ pub_id: String(pubId), player_id: playerId });
+      .insert(payload);
 
     if (error) {
       console.warn("Cloud claim could not be saved", error);
-      if (!isReplay) queueOfflineMutation({ type: "claim", pubId, playerId });
+      const isConflict = error.code === "23505" || error.status === 409;
+      if (!isReplay && !isConflict) queueOfflineMutation({ type: "claim", pubId, playerId, proof });
       return false;
     }
 
     return true;
   } catch (err) {
-    if (!isReplay) queueOfflineMutation({ type: "claim", pubId, playerId });
+    if (!isReplay) queueOfflineMutation({ type: "claim", pubId, playerId, proof });
     return false;
   }
 }
@@ -1022,6 +1264,15 @@ function getClaimVotes(pubId) {
   return claimVotes[String(pubId)] || {};
 }
 
+/**
+ * Retrieves proof photo metadata for a given claimed pub.
+ * @param {string|number} pubId - Unique pub ID
+ * @returns {Object|null} Proof metadata or null when absent
+ */
+function getClaimProof(pubId) {
+  return claimProofs[String(pubId)] || null;
+}
+
 /* ==========================================================================
    8. Peer Validation & Consensus Logic
    ========================================================================== */
@@ -1118,8 +1369,15 @@ function cleanClaims() {
         )
       ])
   );
+  claimProofs = Object.fromEntries(
+    Object.entries(claimProofs).filter(([pubId, proof]) => {
+      const proofPlayerId = proof && proof.playerId ? proof.playerId : claims[pubId];
+      return validPubIds.has(pubId) && claims[pubId] && PLAYER_BY_ID.has(proofPlayerId);
+    })
+  );
   saveClaims();
   saveClaimVotes();
+  saveClaimProofs();
 }
 
 /* ==========================================================================
@@ -1301,6 +1559,7 @@ function setActivePlayer(playerId) {
   filterPubs({ fit: false });
   setStatus("Giocatore attivo: " + getActivePlayer().name + ".", "good");
   showToast(`Giocatore attivo: ${getActivePlayer().name}`, "good", "👤");
+  notifyNewPeerClaimProofs(proofNotificationRowsFromCache());
 }
 
 /**
@@ -1348,12 +1607,152 @@ function markerStyleFor(pub) {
 }
 
 /**
+ * Formats a byte count into a compact Italian file-size string.
+ * @param {number} bytes - File size in bytes
+ * @returns {string} Formatted size
+ */
+function formatFileSize(bytes) {
+  if (!Number.isFinite(bytes)) return "";
+  if (bytes < 1024 * 1024) return Math.ceil(bytes / 1024) + " KB";
+  return (bytes / (1024 * 1024)).toFixed(1).replace(".", ",") + " MB";
+}
+
+/**
+ * Validates an uploaded proof photo file before it is sent to Supabase Storage.
+ * @param {File|null} file - Browser File object
+ * @returns {string} Empty string when valid, otherwise user-facing error text
+ */
+function validateProofPhotoFile(file) {
+  if (!file) return "Carica una foto come prova della visita prima di mettere la spunta.";
+  const extension = String(file.name || "").split(".").pop().toLowerCase();
+  const hasImageMime = Boolean(file.type && file.type.startsWith("image/"));
+  const hasImageExtension = ["jpg", "jpeg", "png", "webp", "gif", "heic", "heif"].includes(extension);
+  if (!hasImageMime && !hasImageExtension) return "Il file prova deve essere un'immagine.";
+  if (file.size > PROOF_PHOTO_MAX_BYTES) {
+    return "La foto è troppo grande: massimo " + formatFileSize(PROOF_PHOTO_MAX_BYTES) + ".";
+  }
+  return "";
+}
+
+/**
+ * Sanitizes a storage path segment for predictable Supabase object names.
+ * @param {string|number} value - Raw path segment
+ * @returns {string} Safe path segment
+ */
+function sanitizeStoragePathSegment(value) {
+  const cleaned = String(value || "item")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+  return cleaned || "item";
+}
+
+/**
+ * Derives a safe file extension from browser file metadata.
+ * @param {File} file - Browser File object
+ * @returns {string} File extension without dot
+ */
+function proofFileExtension(file) {
+  const nameExt = String(file.name || "").split(".").pop().toLowerCase();
+  if (["jpg", "jpeg", "png", "webp", "gif", "heic", "heif"].includes(nameExt)) return nameExt;
+  if (file.type === "image/png") return "png";
+  if (file.type === "image/webp") return "webp";
+  if (file.type === "image/gif") return "gif";
+  if (file.type === "image/heic") return "heic";
+  if (file.type === "image/heif") return "heif";
+  return "jpg";
+}
+
+/**
+ * Builds the Supabase Storage object path for a visit proof photo.
+ * @param {string|number} pubId - Pub ID
+ * @param {string} playerId - Player ID
+ * @param {File} file - Browser File object
+ * @returns {string} Storage object path
+ */
+function proofPhotoStoragePath(pubId, playerId, file) {
+  const randomId = window.crypto && window.crypto.randomUUID
+    ? window.crypto.randomUUID()
+    : Math.random().toString(36).slice(2);
+  const pubSegment = sanitizeStoragePathSegment(pubId);
+  return [
+    sanitizeStoragePathSegment(playerId),
+    pubSegment,
+    Date.now() + "-" + randomId + "." + proofFileExtension(file)
+  ].join("/");
+}
+
+/**
+ * Uploads a visit proof photo to Supabase Storage and returns public metadata.
+ * @param {string|number} pubId - Pub ID
+ * @param {string} playerId - Player ID
+ * @param {File} file - Browser File object
+ * @returns {Promise<Object>} Uploaded proof metadata
+ */
+async function uploadProofPhoto(pubId, playerId, file) {
+  const validationError = validateProofPhotoFile(file);
+  if (validationError) throw new Error(validationError);
+
+  const client = getCloudClient();
+  if (!client) throw new Error("Supabase non è configurato: non posso salvare la foto prova.");
+
+  const photoPath = proofPhotoStoragePath(pubId, playerId, file);
+  const { data, error } = await client.storage
+    .from(CLOUD_PROOF_PHOTO_BUCKET)
+    .upload(photoPath, file, {
+      cacheControl: "31536000",
+      contentType: file.type || "image/jpeg",
+      upsert: false
+    });
+
+  if (error) {
+    throw new Error(error.message || "Upload foto non riuscito.");
+  }
+
+  const storedPath = data && data.path ? data.path : photoPath;
+  const publicResult = client.storage.from(CLOUD_PROOF_PHOTO_BUCKET).getPublicUrl(storedPath);
+  const publicUrl = publicResult && publicResult.data ? publicResult.data.publicUrl : "";
+
+  return {
+    photoPath: storedPath,
+    photoUrl: publicUrl,
+    uploadedAt: new Date().toISOString()
+  };
+}
+
+/**
+ * Deletes an uploaded proof photo from Supabase Storage.
+ * @param {string} photoPath - Storage object path
+ * @returns {Promise<boolean>} True if deletion succeeded or no path was provided
+ */
+async function deleteProofPhoto(photoPath) {
+  if (!photoPath) return true;
+  const client = getCloudClient();
+  if (!client) return false;
+
+  try {
+    const { error } = await client.storage.from(CLOUD_PROOF_PHOTO_BUCKET).remove([photoPath]);
+    if (error) {
+      console.warn("Proof photo could not be deleted", error);
+      return false;
+    }
+    return true;
+  } catch (error) {
+    console.warn("Proof photo deletion failed", error);
+    return false;
+  }
+}
+
+/**
  * Claims a pub visit for a given player with GPS proximity geofencing.
  * @param {string|number} pubId - Unique ID of the pub
  * @param {string} playerId - Player ID making the claim
  * @param {boolean} [bypassGeofence=false] - Whether manual confirmation was already granted
+ * @param {File|null} [proofFile=null] - Photo file proving the visit
+ * @param {HTMLButtonElement|null} [actionButton=null] - Button that triggered the claim
  */
-async function claimPub(pubId, playerId, bypassGeofence = false) {
+async function claimPub(pubId, playerId, bypassGeofence = false, proofFile = null, actionButton = null) {
   const key = String(pubId);
   const pub = pubs.find(item => item.id === key);
   const player = getPlayer(playerId);
@@ -1366,13 +1765,43 @@ async function claimPub(pubId, playerId, bypassGeofence = false) {
     return;
   }
 
+  if (existingPlayer && existingPlayer.id === player.id) {
+    setStatus(pub.name + " è già segnato per " + player.name + ".", "good");
+    focusPub(key);
+    return;
+  }
+
+  const proofValidationError = validateProofPhotoFile(proofFile);
+  if (proofValidationError) {
+    setStatus(proofValidationError, "bad");
+    showToast(proofValidationError, "bad", "📷");
+    focusPub(key);
+    return;
+  }
+
+  if (!isCloudConfigured()) {
+    const message = "Serve Supabase attivo per salvare la foto prova della visita.";
+    setStatus(message, "bad");
+    showToast(message, "bad", "☁️");
+    focusPub(key);
+    return;
+  }
+
+  if (!proofPhotoCloudReady) {
+    const message = "Esegui prima la migrazione Supabase per abilitare le foto prova.";
+    setStatus(message, "bad");
+    showToast(message, "bad", "🛠️");
+    focusPub(key);
+    return;
+  }
+
   // Physical Presence Verification (Geofencing at 200m)
   if (!bypassGeofence && lastUserCoords) {
     const distance = distanceFromUser(pub);
     if (Number.isFinite(distance) && distance > GEOFENCE_RADIUS_METERS) {
       pendingConfirmCallback = () => {
         closeModal(els.confirmModal);
-        claimPub(pubId, playerId, true);
+        claimPub(pubId, playerId, true, proofFile, actionButton);
       };
       els.confirmModalText.innerHTML = `Ti trovi a <strong>${formatDistance(distance)}</strong> da <em>${escapeHTML(pub.name)}</em> (oltre il raggio GPS di ${GEOFENCE_RADIUS_METERS} m).<br><br>Vuoi confermare comunque la spunta manuale?`;
       openModal(els.confirmModal);
@@ -1380,25 +1809,65 @@ async function claimPub(pubId, playerId, bypassGeofence = false) {
     }
   }
 
-  if (!(await insertCloudClaim(key, player.id))) {
+  const originalButtonText = actionButton ? actionButton.textContent : "";
+  if (actionButton) {
+    actionButton.disabled = true;
+    actionButton.textContent = "Carico foto...";
+  }
+
+  let proof;
+  try {
+    proof = await uploadProofPhoto(key, player.id, proofFile);
+  } catch (error) {
+    console.warn("Proof photo upload failed", error);
+    if (actionButton) {
+      actionButton.disabled = false;
+      actionButton.textContent = originalButtonText || "Metti spunta";
+    }
+    const message = error && error.message ? error.message : "Non riesco a caricare la foto prova.";
+    setStatus(message, "bad");
+    showToast(message, "bad", "📷");
+    focusPub(key);
+    return;
+  }
+
+  if (actionButton) actionButton.textContent = "Salvo visita...";
+
+  if (!(await insertCloudClaim(key, player.id, proof))) {
     await loadCloudClaims();
     filterPubs({ fit: false });
     const remotePlayer = getClaimPlayer(key);
     const message = remotePlayer
       ? pub.name + " è già stato visitato da " + remotePlayer.name + "."
-      : "Spunta salvata offline (verrà sincronizzata appena torna la connessione).";
+      : "Foto caricata, ma la spunta è in coda offline e verrà sincronizzata appena torna la connessione.";
+    if (remotePlayer && proof && proof.photoPath) {
+      deleteProofPhoto(proof.photoPath);
+    }
+    if (actionButton) {
+      actionButton.disabled = false;
+      actionButton.textContent = originalButtonText || "Metti spunta";
+    }
     setStatus(message, "bad");
     focusPub(key);
     return;
   }
 
   claims[key] = player.id;
+  claimProofs[key] = {
+    playerId: player.id,
+    photoPath: proof.photoPath,
+    photoUrl: proof.photoUrl,
+    uploadedAt: proof.uploadedAt,
+    claimedAt: proof.uploadedAt
+  };
   delete claimVotes[key];
   saveClaims();
+  saveClaimProofs();
   saveClaimVotes();
+  markClaimProofNotificationsSeen(player.id, proofTimestampMs(claimProofs[key]) || Date.now());
   filterPubs({ fit: false });
   setStatus(pub.name + " segnato per " + player.name + ". In attesa di validazione.", "good");
-  showToast(`Spunta registrata per ${player.name}`, "good", "🍻");
+  showToast(`Spunta registrata con foto per ${player.name}`, "good", "📷");
   focusPub(key);
 }
 
@@ -1426,10 +1895,16 @@ async function unclaimPub(pubId) {
     return;
   }
 
+  const proof = getClaimProof(key);
+  if (proof && proof.photoPath) {
+    deleteProofPhoto(proof.photoPath);
+  }
   delete claims[key];
   delete claimVotes[key];
+  delete claimProofs[key];
   saveClaims();
   saveClaimVotes();
+  saveClaimProofs();
   filterPubs({ fit: false });
   setStatus("Spunta rimossa da " + pub.name + ".", "good");
   showToast(`Spunta rimossa da ${pub.name}`, "", "🗑️");
@@ -1470,11 +1945,17 @@ async function voteOnClaim(pubId, voterId, vote) {
   saveClaimVotes();
 
   if (shouldCancelClaim(key)) {
+    const proof = getClaimProof(key);
     await deleteCloudClaim(key, claimedBy.id);
+    if (proof && proof.photoPath) {
+      deleteProofPhoto(proof.photoPath);
+    }
     delete claims[key];
     delete claimVotes[key];
+    delete claimProofs[key];
     saveClaims();
     saveClaimVotes();
+    saveClaimProofs();
     filterPubs({ fit: false });
     setStatus("Visita annullata: " + pub.name + " è stata rifiutata dagli altri giocatori.", "bad");
     showToast(`Visita a ${pub.name} annullata (rifiuto unanime)`, "bad", "❌");
@@ -1502,6 +1983,50 @@ async function voteOnClaim(pubId, voterId, vote) {
 /* ==========================================================================
    12. HTML Popup & Card Component Builders
    ========================================================================== */
+
+/**
+ * Builds an upload control for the proof photo required when claiming a pub.
+ * @param {Object} pub - Pub object
+ * @returns {string} HTML markup
+ */
+function proofUploadHTML(pub) {
+  const inputId = "proof-photo-" + sanitizeStoragePathSegment(pub.id);
+  return [
+    '<div class="popup-proof-upload">',
+    '<label for="' + escapeAttr(inputId) + '">Foto prova visita</label>',
+    '<input id="' + escapeAttr(inputId) + '" class="popup-proof-input" type="file"',
+    ' accept="image/*" capture="environment"',
+    ' data-proof-input data-pub-id="' + escapeAttr(pub.id) + '" />',
+    '<div class="popup-proof-hint">Scatta o scegli una foto del pub prima di segnare la visita.</div>',
+    '</div>'
+  ].join("");
+}
+
+/**
+ * Builds the proof photo preview shown on claimed pub popups.
+ * @param {Object} pub - Pub object
+ * @returns {string} HTML markup
+ */
+function claimProofHTML(pub) {
+  const proof = getClaimProof(pub.id);
+  if (!proof) return "";
+
+  const uploadedAt = proof.uploadedAt ? new Date(proof.uploadedAt) : null;
+  const uploadedText = uploadedAt && Number.isFinite(uploadedAt.getTime())
+    ? uploadedAt.toLocaleString("it-IT", { dateStyle: "short", timeStyle: "short" })
+    : "";
+  const image = proof.photoUrl
+    ? '<a class="popup-proof-link" href="' + escapeAttr(proof.photoUrl) + '" target="_blank" rel="noopener"><img class="popup-proof-image" src="' + escapeAttr(proof.photoUrl) + '" alt="Foto prova visita per ' + escapeAttr(pub.name) + '" loading="lazy" /></a>'
+    : '<div class="popup-proof-missing">Foto salvata nello Storage: ' + escapeHTML(proof.photoPath || "path non disponibile") + '</div>';
+
+  return [
+    '<div class="popup-proof-card">',
+    '<div class="popup-proof-title">Prova visita caricata</div>',
+    image,
+    uploadedText ? '<div class="popup-proof-time">Caricata: ' + escapeHTML(uploadedText) + '</div>' : "",
+    '</div>'
+  ].join("");
+}
 
 /**
  * Builds the HTML string describing the peer-validation status badge in map popups.
@@ -1585,11 +2110,12 @@ function claimControlsHTML(pub) {
     return [
       '<div class="popup-game">',
       '<div class="popup-state">Pub libero</div>',
+      proofUploadHTML(pub),
       '<button class="popup-action" type="button" data-game-action="claim"',
       ' data-pub-id="' + escapeAttr(pub.id) + '"',
       ' data-player-id="' + escapeAttr(activePlayer.id) + '"',
       ' style="' + playerStyleVars(activePlayer) + '">',
-      'Metti spunta per ' + escapeHTML(activePlayer.name),
+      'Metti spunta con foto per ' + escapeHTML(activePlayer.name),
       '</button>',
       '</div>'
     ].join("");
@@ -1600,6 +2126,7 @@ function claimControlsHTML(pub) {
     '<div class="popup-state claimed" style="' + claimStyleVars(claimedBy) + '">',
     'Visitato da ' + escapeHTML(claimedBy.name),
     '</div>',
+    claimProofHTML(pub),
     validationStateHTML(pub),
     voteControlsHTML(pub, activePlayer, claimedBy),
     (isClaimValidated(pub.id) ? '' : ('<div class="popup-detail">Serve l\'approvazione di ' + approvalsNeeded(pub.id) + ' giocatori per validare.</div>')),
@@ -1684,6 +2211,17 @@ function resultOwnerHTML(pub, claimedBy) {
   }
 
   return '<div class="card-owner" style="' + claimStyleVars(claimedBy) + '">' + escapeHTML(text) + '</div>';
+}
+
+/**
+ * Builds a compact proof photo indicator for result cards.
+ * @param {Object} pub - Pub object
+ * @returns {string} HTML markup
+ */
+function resultProofHTML(pub) {
+  const proof = getClaimProof(pub.id);
+  if (!proof) return "";
+  return '<div class="card-proof">📷 Prova foto caricata</div>';
 }
 
 /* ==========================================================================
@@ -1940,6 +2478,7 @@ async function loadPubsFromAPI(options = {}) {
     );
     if (pubPayload.duplicateCount) details.push(pubPayload.duplicateCount + " duplicati esclusi");
     if (cloudLoaded) details.push("database condiviso attivo");
+    if (cloudLoaded && !proofPhotoCloudReady) details.push("foto prova da configurare in Supabase");
     if (isCloudConfigured() && !cloudLoaded) details.push("database condiviso non raggiungibile");
     const detailText = " (" + details.join(", ") + ").";
     setStatus(
@@ -2013,6 +2552,7 @@ function renderResults() {
       const locality = [pub.locality, pub.region].filter(Boolean).join(", ");
       const localityLine = [locality, pub.postcode].filter(Boolean).join(" - ");
       const owner = claimedBy ? resultOwnerHTML(pub, claimedBy) : "";
+      const proof = claimedBy ? resultProofHTML(pub) : "";
       const distance = distanceHTML(pub, "card-distance");
       return [
         '<article class="' + articleClass + '" data-id="' + escapeAttr(pub.id) + '"' + articleStyle,
@@ -2025,6 +2565,7 @@ function renderResults() {
         '<div class="card-meta">' + escapeHTML(address) + '</div>',
         distance,
         owner,
+        proof,
         '</article>'
       ].join("");
     })
@@ -2857,6 +3398,7 @@ function exportGeoJSON() {
   const features = pubs.map(pub => {
     const claim = getClaimPlayer(pub.id);
     const votes = getClaimVotes(pub.id);
+    const proof = getClaimProof(pub.id);
     return {
       type: "Feature",
       geometry: {
@@ -2870,6 +3412,8 @@ function exportGeoJSON() {
         phone: pub.telephone,
         claimedBy: claim ? claim.name : null,
         status: !claim ? "free" : (isClaimValidated(pub.id) ? "validated" : "pending"),
+        proofPhotoUrl: proof ? proof.photoUrl : null,
+        proofPhotoPath: proof ? proof.photoPath : null,
         votes: votes
       }
     };
@@ -2888,9 +3432,10 @@ function exportGeoJSON() {
  * Exports pub visit history as a CSV file.
  */
 function exportCSV() {
-  const headers = ["Pub ID", "Name", "Latitude", "Longitude", "Address", "Locality", "Region", "Postcode", "Claimed By", "Status"];
+  const headers = ["Pub ID", "Name", "Latitude", "Longitude", "Address", "Locality", "Region", "Postcode", "Claimed By", "Status", "Proof Photo URL"];
   const rows = pubs.map(pub => {
     const claim = getClaimPlayer(pub.id);
+    const proof = getClaimProof(pub.id);
     const status = !claim ? "Free" : (isClaimValidated(pub.id) ? "Validated" : "Pending");
     return [
       pub.id,
@@ -2902,7 +3447,8 @@ function exportCSV() {
       `"${(pub.region || "").replaceAll('"', '""')}"`,
       `"${(pub.postcode || "").replaceAll('"', '""')}"`,
       claim ? claim.name : "",
-      status
+      status,
+      proof && proof.photoUrl ? `"${proof.photoUrl.replaceAll('"', '""')}"` : ""
     ].join(",");
   });
 
@@ -3223,7 +3769,10 @@ document.addEventListener("click", event => {
   if (!button || button.disabled) return;
   const pubId = button.dataset.pubId;
   if (button.dataset.gameAction === "claim") {
-    claimPub(pubId, button.dataset.playerId);
+    const popupGame = button.closest(".popup-game");
+    const proofInput = popupGame ? popupGame.querySelector("[data-proof-input]") : null;
+    const proofFile = proofInput && proofInput.files ? proofInput.files[0] : null;
+    claimPub(pubId, button.dataset.playerId, false, proofFile, button);
   } else if (button.dataset.gameAction === "unclaim") {
     unclaimPub(pubId);
   } else if (button.dataset.gameAction === "approve") {
@@ -3269,6 +3818,3 @@ try {
   console.error(error);
   setStatus("Errore iniziale nello script. Controlla la console del browser.", "bad");
 }
-
-
-

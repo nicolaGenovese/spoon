@@ -18,12 +18,25 @@
 create table if not exists public.pub_claims (
   pub_id text primary key,
   player_id text not null check (player_id in ('daniel', 'stefano', 'nicola')),
-  claimed_at timestamptz not null default now()
+  claimed_at timestamptz not null default now(),
+  proof_photo_path text,
+  proof_photo_url text,
+  proof_uploaded_at timestamptz
 );
+
+-- Add proof-photo columns when migrating an existing database
+alter table public.pub_claims
+  add column if not exists proof_photo_path text,
+  add column if not exists proof_photo_url text,
+  add column if not exists proof_uploaded_at timestamptz;
 
 -- Index on player_id for fast filtering and score calculation
 create index if not exists pub_claims_player_id_idx
   on public.pub_claims (player_id);
+
+-- Index on proof upload time for fast notification checks
+create index if not exists pub_claims_proof_uploaded_at_idx
+  on public.pub_claims (proof_uploaded_at);
 
 -- Enable Row Level Security
 alter table public.pub_claims enable row level security;
@@ -40,12 +53,16 @@ create policy "pub_claims_select_public"
   to anon
   using (true);
 
--- Allow anonymous inserts restricted to valid player IDs
+-- Allow anonymous inserts restricted to valid player IDs and a Supabase Storage proof path
 create policy "pub_claims_insert_public"
   on public.pub_claims
   for insert
   to anon
-  with check (player_id in ('daniel', 'stefano', 'nicola'));
+  with check (
+    player_id in ('daniel', 'stefano', 'nicola')
+    and proof_photo_path is not null
+    and length(trim(proof_photo_path)) > 0
+  );
 
 -- Allow anonymous deletion of claims (e.g., player unclaims or consensus rejects)
 create policy "pub_claims_delete_public"
@@ -55,7 +72,69 @@ create policy "pub_claims_delete_public"
   using (true);
 
 -- ------------------------------------------------------------------------------
--- 2. Table: pub_claim_votes
+-- 2. Storage Bucket: pub-visit-proofs
+-- Stores visit proof photos uploaded before a pub claim is inserted.
+-- ------------------------------------------------------------------------------
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'pub-visit-proofs',
+  'pub-visit-proofs',
+  true,
+  6291456,
+  array['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/heic', 'image/heif']::text[]
+)
+on conflict (id) do update
+set
+  public = excluded.public,
+  file_size_limit = excluded.file_size_limit,
+  allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "pub_visit_proofs_select_public" on storage.objects;
+drop policy if exists "pub_visit_proofs_insert_public" on storage.objects;
+drop policy if exists "pub_visit_proofs_update_public" on storage.objects;
+drop policy if exists "pub_visit_proofs_delete_public" on storage.objects;
+
+-- Anyone with the anon key can read proof photos in this friendly-group app.
+create policy "pub_visit_proofs_select_public"
+  on storage.objects
+  for select
+  to anon
+  using (bucket_id = 'pub-visit-proofs');
+
+-- Anonymous uploads are limited to known player top-level folders.
+create policy "pub_visit_proofs_insert_public"
+  on storage.objects
+  for insert
+  to anon
+  with check (
+    bucket_id = 'pub-visit-proofs'
+    and (storage.foldername(name))[1] in ('daniel', 'stefano', 'nicola')
+  );
+
+create policy "pub_visit_proofs_update_public"
+  on storage.objects
+  for update
+  to anon
+  using (
+    bucket_id = 'pub-visit-proofs'
+    and (storage.foldername(name))[1] in ('daniel', 'stefano', 'nicola')
+  )
+  with check (
+    bucket_id = 'pub-visit-proofs'
+    and (storage.foldername(name))[1] in ('daniel', 'stefano', 'nicola')
+  );
+
+create policy "pub_visit_proofs_delete_public"
+  on storage.objects
+  for delete
+  to anon
+  using (
+    bucket_id = 'pub-visit-proofs'
+    and (storage.foldername(name))[1] in ('daniel', 'stefano', 'nicola')
+  );
+
+-- ------------------------------------------------------------------------------
+-- 3. Table: pub_claim_votes
 -- Stores peer validation votes ('approve' or 'reject') cast by other players.
 -- ------------------------------------------------------------------------------
 create table if not exists public.pub_claim_votes (
@@ -71,7 +150,7 @@ create index if not exists pub_claim_votes_pub_id_idx
   on public.pub_claim_votes (pub_id);
 
 -- ------------------------------------------------------------------------------
--- 3. Trigger Function: Reject Self-Voting
+-- 4. Trigger Function: Reject Self-Voting
 -- Prevents a player from voting on their own pub claim.
 -- ------------------------------------------------------------------------------
 create or replace function public.pub_claim_votes_reject_self_vote()
@@ -151,4 +230,3 @@ create policy "pub_claim_votes_update_public"
 
 -- Note: No direct delete policy for anonymous role on pub_claim_votes;
 -- votes are automatically deleted in cascade when a pub_claim record is deleted.
-

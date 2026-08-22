@@ -26,6 +26,8 @@ window.SPOON_CLOUD_CONFIG = {
   table: "pub_claims",
 
   /** @type {string} Target table for peer validation votes */
-  votesTable: "pub_claim_votes"
-};
+  votesTable: "pub_claim_votes",
 
+  /** @type {string} Supabase Storage bucket for visit proof photos */
+  proofPhotoBucket: "pub-visit-proofs"
+};

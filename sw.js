@@ -8,7 +8,7 @@
 "use strict";
 
 /** @type {string} Unique cache identifier incremented on new releases */
-const CACHE_NAME = "spoon-pub-race-v2";
+const CACHE_NAME = "spoon-pub-race-v3";
 
 /** @type {string[]} Core application shell assets cached for offline use */
 const APP_SHELL = [
@@ -65,4 +65,3 @@ self.addEventListener("fetch", event => {
       .catch(() => caches.match(request))
   );
 });
-

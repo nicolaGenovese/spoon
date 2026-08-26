@@ -8,7 +8,7 @@
 "use strict";
 
 /** @type {string} Unique cache identifier incremented on new releases */
-const CACHE_NAME = "spoon-pub-race-v3";
+const CACHE_NAME = "spoon-pub-race-v4";
 
 /** @type {string[]} Core application shell assets cached for offline use */
 const APP_SHELL = [
@@ -17,6 +17,28 @@ const APP_SHELL = [
   "./styles.css",
   "./app.js",
   "./cloud-config.js",
+  "./js/config.js",
+  "./js/state.js",
+  "./js/main.js",
+  "./js/utils/html.js",
+  "./js/services/storage.js",
+  "./js/services/supabase.js",
+  "./js/services/pubsApi.js",
+  "./js/services/geo.js",
+  "./js/map/mapInstance.js",
+  "./js/map/clusters.js",
+  "./js/ui/dom.js",
+  "./js/ui/notifications.js",
+  "./js/ui/theme.js",
+  "./js/ui/bottomSheet.js",
+  "./js/ui/modals.js",
+  "./js/ui/pubViews.js",
+  "./js/ui/render.js",
+  "./js/ui/export.js",
+  "./js/game/claims.js",
+  "./js/game/votes.js",
+  "./js/game/stats.js",
+  "./js/game/crawl.js",
   "./manifest.json",
   "./icon.svg"
 ];

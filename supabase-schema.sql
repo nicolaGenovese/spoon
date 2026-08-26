@@ -80,7 +80,7 @@ values (
   'pub-visit-proofs',
   'pub-visit-proofs',
   true,
-  6291456,
+  10485760,
   array['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/heic', 'image/heif']::text[]
 )
 on conflict (id) do update

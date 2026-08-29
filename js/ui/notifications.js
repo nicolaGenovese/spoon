@@ -3,6 +3,11 @@
  * @description Status text, toast notifications, web-audio feedback and haptics.
  */
 
+/**
+ * Updates the top status message and dot indicator class in the UI.
+ * @param {string} message - Status text to display
+ * @param {string} [type=""] - Status dot style class ('good' | 'bad' | '')
+ */
 function setStatus(message, type = "") {
   els.statusText.textContent = message;
   els.statusDot.className = ["dot", type].filter(Boolean).join(" ");

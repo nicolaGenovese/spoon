@@ -3,6 +3,10 @@
  * @description Geolocation, Haversine distance, geofencing helpers and near-me flow.
  */
 
+/**
+ * Updates UI state during active GPS location acquisition.
+ * @param {boolean} value - True if locating
+ */
 function setLocating(value) {
   isLocating = value;
   els.nearMeBtn.textContent = value ? "Localizzo..." : "Vicino a me";

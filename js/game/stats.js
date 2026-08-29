@@ -212,14 +212,6 @@ function renderStatsModal() {
   els.regionsTabContent.innerHTML = regionsHTML;
 }
 
-/* ==========================================================================
-   17. Pub Crawl Planner, Export & Share Engine
-   ========================================================================== */
-
-/**
- * Calculates optimal walking route between user GPS location and N closest unvisited pubs.
- */
-
 Object.assign(globalThis, {
   calculatePlayerStats,
   renderStatsModal

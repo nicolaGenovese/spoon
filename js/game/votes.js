@@ -64,9 +64,10 @@ function shouldCancelClaim(pubId) {
 }
 
 /**
- * Cleans orphaned claims and votes from local memory if pubs or players no longer exist.
+ * Calculates a player's official score (count of fully validated pub visits).
+ * @param {string} playerId - Player ID
+ * @returns {number} Score count
  */
-
 function getScore(playerId) {
   return Object.entries(claims)
     .filter(([pubId, claimedBy]) => claimedBy === playerId && isClaimValidated(pubId))
@@ -74,9 +75,12 @@ function getScore(playerId) {
 }
 
 /**
- * Renders the top player picker tab buttons with live scores.
+ * Casts a peer validation vote ('approve' or 'reject') on another player's visit claim.
+ * If all opponents reject the visit, the claim is automatically canceled and deleted.
+ * @param {string|number} pubId - Unique pub ID
+ * @param {string} voterId - Player ID casting the vote
+ * @param {'approve'|'reject'} vote - Vote choice
  */
-
 async function voteOnClaim(pubId, voterId, vote) {
   const key = String(pubId);
   const pub = pubs.find(item => item.id === key);
@@ -137,16 +141,6 @@ async function voteOnClaim(pubId, voterId, vote) {
   }
   focusPub(key);
 }
-
-/* ==========================================================================
-   12. HTML Popup & Card Component Builders
-   ========================================================================== */
-
-/**
- * Builds an upload control for the proof photo required when claiming a pub.
- * @param {Object} pub - Pub object
- * @returns {string} HTML markup
- */
 
 Object.assign(globalThis, {
   getVoteSummary,

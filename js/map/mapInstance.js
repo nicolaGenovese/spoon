@@ -61,6 +61,10 @@ if ("ResizeObserver" in window) {
   resizeObserver.observe(mapElement);
 }
 
+/**
+ * Fits the Leaflet map bounds to envelop all currently visible pubs.
+ * @param {boolean} [animate=true] - Whether to animate map zoom
+ */
 function fitToVisible(animate = true) {
   const pubsToFit = filteredPubs.length ? filteredPubs : pubs;
   if (!pubsToFit.length) return;
@@ -68,15 +72,10 @@ function fitToVisible(animate = true) {
   map.fitBounds(bounds, { padding: [40, 40], animate, maxZoom: 14 });
 }
 
-/* ==========================================================================
-   15. Device GPS Geolocation & Spatial Sorting Engine
-   ========================================================================== */
-
 /**
- * Updates UI state during active GPS location acquisition.
- * @param {boolean} value - True if locating
+ * Renders the user's GPS position marker and accuracy circle on the Leaflet map.
+ * @param {GeolocationPosition} position - Geolocation fix
  */
-
 function renderUserLocation(position) {
   const coords = position.coords;
   const latLng = [coords.latitude, coords.longitude];
@@ -128,10 +127,9 @@ function focusNearestPubFromGPS(nearest, position) {
 }
 
 /**
- * Generates an informative error message when Geolocation API is unavailable in current context.
- * @returns {string} Error text
+ * Centers the map on a given pub ID, opens its popup, and collapses mobile bottom-sheet.
+ * @param {string|number} id - Unique pub ID
  */
-
 function focusPub(id) {
   const key = String(id);
   const pub = pubs.find(item => item.id === key);
@@ -153,12 +151,6 @@ function scrollSelectedResult() {
   if (!selectedCard) return;
   selectedCard.scrollIntoView({ block: "nearest" });
 }
-
-/**
- * Parses an HTML string and returns stripped plain text.
- * @param {string} value - HTML string
- * @returns {string} Plain text
- */
 
 Object.assign(globalThis, {
   refreshMapSize,

@@ -303,14 +303,6 @@ async function unclaimPub(pubId) {
   focusPub(key);
 }
 
-/**
- * Casts a peer validation vote ('approve' or 'reject') on another player's visit claim.
- * If all opponents reject the visit, the claim is automatically canceled and deleted.
- * @param {string|number} pubId - Unique pub ID
- * @param {string} voterId - Player ID casting the vote
- * @param {'approve'|'reject'} vote - Vote choice
- */
-
 Object.assign(globalThis, {
   formatFileSize,
   validateProofPhotoFile,

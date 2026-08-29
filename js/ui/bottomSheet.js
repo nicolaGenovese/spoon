@@ -59,12 +59,6 @@ if (mobileSheetQuery.addEventListener) {
   mobileSheetQuery.addListener(syncMobileSheetLayout);
 }
 
-/**
- * Updates the top status message and dot indicator class in the UI.
- * @param {string} message - Status text to display
- * @param {string} [type=""] - Status dot style class ('good' | 'bad' | '')
- */
-
 Object.assign(globalThis, {
   isMobileSheetLayout,
   setMobileSheetExpanded,

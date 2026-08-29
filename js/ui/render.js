@@ -3,6 +3,9 @@
  * @description Sidebar controls, pub filtering, marker rendering and list rendering.
  */
 
+/**
+ * Renders the top player picker tab buttons with live scores.
+ */
 function renderPlayerPicker() {
   els.playerPicker.innerHTML = PLAYERS
     .map(player => {
@@ -268,11 +271,6 @@ function filterPubs(options = {}) {
   render();
   if (options.fit !== false) fitToVisible(false);
 }
-
-/**
- * Fits the Leaflet map bounds to envelop all currently visible pubs.
- * @param {boolean} [animate=true] - Whether to animate map zoom
- */
 
 Object.assign(globalThis, {
   renderPlayerPicker,

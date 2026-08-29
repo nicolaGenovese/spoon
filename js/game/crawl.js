@@ -3,6 +3,9 @@
  * @description Pub crawl itinerary calculation and route rendering.
  */
 
+/**
+ * Calculates optimal walking route between user GPS location and N closest unvisited pubs.
+ */
 function planPubCrawl() {
   if (!lastUserCoords && !pubs.length) {
     showToast("Attiva prima 'Vicino a me' per pianificare dal tuo punto GPS.", "bad", "📍");

@@ -162,15 +162,6 @@ function downloadShareCard() {
   showToast("Immagine card scaricata!", "good", "🖼️");
 }
 
-/* ==========================================================================
-   18. Interactive Focus, String Sanitization & Service Worker Registration
-   ========================================================================== */
-
-/**
- * Centers the map on a given pub ID, opens its popup, and collapses mobile bottom-sheet.
- * @param {string|number} id - Unique pub ID
- */
-
 Object.assign(globalThis, {
   downloadFile,
   exportGeoJSON,

@@ -3,6 +3,11 @@
  * @description HTML escaping and plain-text conversion helpers.
  */
 
+/**
+ * Parses an HTML string and returns stripped plain text.
+ * @param {string} value - HTML string
+ * @returns {string} Plain text
+ */
 function htmlToText(value) {
   const doc = new DOMParser().parseFromString(String(value || ""), "text/html");
   return doc.body.textContent || "";
@@ -30,10 +35,6 @@ function escapeHTML(value) {
 function escapeAttr(value) {
   return escapeHTML(value).replaceAll("`", "&#096;");
 }
-
-/**
- * Registers the Service Worker for Progressive Web App (PWA) offline capabilities.
- */
 
 Object.assign(globalThis, {
   htmlToText,

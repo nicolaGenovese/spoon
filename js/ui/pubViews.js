@@ -17,11 +17,10 @@ function claimStyleVars(player) {
 }
 
 /**
- * Calculates a player's official score (count of fully validated pub visits).
- * @param {string} playerId - Player ID
- * @returns {number} Score count
+ * Builds an upload control for the proof photo required when claiming a pub.
+ * @param {Object} pub - Pub object
+ * @returns {string} HTML markup
  */
-
 function proofUploadHTML(pub) {
   const inputId = "proof-photo-" + sanitizeStoragePathSegment(pub.id);
   return [
@@ -256,16 +255,6 @@ function resultProofHTML(pub) {
   if (!proof) return "";
   return '<div class="card-proof">📷 Prova foto caricata</div>';
 }
-
-/* ==========================================================================
-   13. JDW WordPress REST API Ingestion & Deduplication
-   ========================================================================== */
-
-/**
- * Constructs the paginated API URL for the Wetherspoon WordPress REST endpoint.
- * @param {number} page - Page number (1-indexed)
- * @returns {string} URL string
- */
 
 Object.assign(globalThis, {
   playerStyleVars,

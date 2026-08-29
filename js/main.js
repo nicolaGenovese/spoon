@@ -25,6 +25,9 @@ import "./game/stats.js";
 import "./game/crawl.js";
 import "./ui/export.js";
 
+/**
+ * Registers the Service Worker for Progressive Web App (PWA) offline capabilities.
+ */
 function registerServiceWorker() {
   if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
 

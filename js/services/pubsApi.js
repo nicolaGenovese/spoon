@@ -3,6 +3,11 @@
  * @description Wetherspoon WordPress REST API ingestion, cache and load orchestration.
  */
 
+/**
+ * Constructs the paginated API URL for the Wetherspoon WordPress REST endpoint.
+ * @param {number} page - Page number (1-indexed)
+ * @returns {string} URL string
+ */
 function apiURL(page) {
   const url = new URL(PUBS_API_URL);
   url.searchParams.set("per_page", String(PUBS_API_PAGE_SIZE));

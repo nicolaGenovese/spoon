@@ -1,0 +1,37 @@
+1. Performance e Gestione dei Dati
+Gestione del dataset dei Pub: L'app mostra un avviso "Caricamento dati pub Wetherspoon...". Se stai caricando un file JSON di grandi dimensioni con tutti i Wetherspoon del Regno Unito, ti consiglio di implementare il Clustering dei marker sulla mappa (es. tramite il plugin MarkerCluster se usi Leaflet o Supercluster). Caricare centinaia di pin contemporaneamente sul DOM della mappa fa crollare gli FPS sui dispositivi mobili.
+
+Offline-First (PWA Reale): Ho visto che hai un file manifest.json. Ottimo. Devi però assicurarti che ci sia un Service Worker attivo e ben configurato (es. usando Workbox di Google). Un utente che fa un pub crawl potrebbe perdere il segnale dentro un pub o in metropolitana; l'app deve potersi avviare, mostrare la mappa (almeno le zone in cache) e permettere i check-in completamente offline, sincronizzando i dati in seguito.
+
+IndexedDB vs LocalStorage: Se stai salvando i dati di gioco, le statistiche e i trofei nel localStorage, considera di passare a IndexedDB (magari usando un wrapper semplice come localForage). È asincrono (non blocca il thread principale) ed è molto più sicuro per immagazzinare dati strutturati e lo stato del profilo.
+
+2. User Experience (UX) & UI
+Mobile-First e Bottom Sheets: Questa è un'app che verrà usata al 99% su smartphone. La sezione <aside> (Pub e filtri) dovrebbe comportarsi come un "Bottom Sheet" (un pannello che scorre dal basso verso l'alto, stile Google Maps), lasciando la mappa a tutto schermo come elemento principale.
+
+Dark Mode Nativa: I pub crawl si fanno prevalentemente di sera. Aggiungi il supporto a prefers-color-scheme: dark tramite CSS e assicurati che anche il layer della mappa (Mapbox/Leaflet) abbia uno stile scuro per non accecare gli utenti quando escono dal pub.
+
+Gestione Aggressiva del GPS: La modale "Verifica Posizione" è un'ottima idea. Tuttavia, i browser su iOS/Android sono molto severi con i permessi di geolocalizzazione. Assicurati di gestire in modo elegante il caso in cui l'utente nega il permesso, permettendo magari un check-in "manuale" basato sulla fiducia, oppure fornendo istruzioni chiare su come riattivare il GPS nelle impostazioni del browser.
+
+3. API e Funzionalità Core
+L'Algoritmo del Pub Crawl (Pianificatore): Ho visto il tool per calcolare l'itinerario a piedi (3, 5, o 7 pub). Per renderlo davvero ottimizzato, puoi usare una libreria come Turf.js per calcolare le distanze lineari lato client in un batter d'occhio, oppure integrare l'API di OSRM (Open Source Routing Machine) o Mapbox Directions per tracciare il percorso a piedi effettivo sulla mappa, evitando che l'utente debba attraversare fiumi senza ponti.
+
+Condivisione Nativa (Web Share API): Ho visto che usi un elemento <canvas> per generare una card riassuntiva del punteggio (bellissima idea per Instagram/WhatsApp). Invece di far solo scaricare l'immagine, converti il canvas in un Blob e usa la navigator.share() API (Web Share API). In questo modo, su mobile, all'utente si aprirà direttamente il menu di sistema di iOS/Android con WhatsApp, Telegram o Instagram pronti a ricevere l'immagine.
+
+4. Accessibilità (A11y)
+Hai già fatto un lavoro superbo con aria-live="polite" e aria-label. Per portarlo al 100%:
+
+Focus Trapping nelle Modali: Quando apri una modale (es. 🏆 Statistiche o 🔒 PIN), il focus della tastiera deve rimanere intrappolato all'interno della modale. Quando la modale si chiude, il focus deve tornare esattamente al pulsante che l'ha aperta.
+
+Focus Visibile: Assicurati che i filtri e i pulsanti della mappa abbiano un :focus-visible chiaro (un contorno evidenziato) per chi naviga l'app senza touch (es. utenti con lettori di schermo o che usano la tastiera).
+
+5. Sicurezza (La questione del PIN)
+PIN Profilo: Hai implementato una "Sicurezza PIN Profilo". Tecnicamente parlando, in un'app interamente frontend, è impossibile proteggere davvero i dati (un utente tecnico potrebbe aprire i DevTools e leggere/cancellare il PIN dal LocalStorage). Ti suggerisco di usare l'API Web Crypto per generare un hash del PIN, salvando l'hash e non il PIN in chiaro. Aggiungi anche un piccolo disclaimer ironico che spieghi che la sicurezza è pensata per "non farsi rubare il telefono dagli amici ubriachi al tavolo", piuttosto che per reale sicurezza crittografica.
+
+6. Architettura del Codice
+Dal codice risultante sembra un progetto Vanilla JS o comunque compilato in modo molto pulito. Se non lo stai già facendo:
+
+Usa un bundler moderno come Vite se il progetto dovesse crescere.
+
+Per la mappa, estrai la logica in Web Components o piccoli moduli ES6 per separare nettamente l'interfaccia (DOM), la logica di calcolo dei percorsi (Routing) e lo stato del giocatore (Punteggio/PIN).
+
+In sintesi: Il progetto è molto solido. Il salto di qualità tecnico lo otterrai trasformandolo in una vera e propria PWA installabile con funzionamento Offline-first, integrando la Web Share API per la viralità della card Canvas, e assicurandoti che i marker sulla mappa siano renderizzati tramite clustering per salvare batteria e RAM degli smartphone.

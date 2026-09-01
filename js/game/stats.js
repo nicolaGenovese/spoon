@@ -98,8 +98,9 @@ function calculatePlayerStats(playerId) {
   const pendingPubs = pubs.filter(p => pendingPubIds.includes(p.id));
 
   let votesCastCount = 0;
-  Object.entries(claimVotes).forEach(([pubId, votes]) => {
-    if (claims[pubId] && claims[pubId] !== playerId && votes[playerId]) {
+  Object.entries(claimVotes).forEach(([pubId]) => {
+    const pubVotes = getClaimVotes(pubId);
+    if (claims[pubId] && claims[pubId] !== playerId && pubVotes[playerId]) {
       votesCastCount++;
     }
   });

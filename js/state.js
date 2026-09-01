@@ -105,7 +105,9 @@ function getClaimPlayer(pubId) {
  * @returns {Object<string, string>} Map of voterId -> 'approve'|'reject'
  */
 function getClaimVotes(pubId) {
-  return claimVotes[String(pubId)] || {};
+  const votes = claimVotes[String(pubId)];
+  if (!votes || typeof votes !== "object" || Array.isArray(votes)) return {};
+  return votes;
 }
 
 /**

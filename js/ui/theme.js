@@ -10,9 +10,7 @@ function applyTheme() {
     els.themeToggleBtn.textContent = isDark ? "☀️" : "🌙";
     els.themeToggleBtn.title = isDark ? "Passa al tema Chiaro" : "Passa al tema Scuro";
   }
-  if (baseTileLayer) {
-    baseTileLayer.setUrl(isDark ? TILE_URL_DARK : TILE_URL_LIGHT);
-  }
+  if (baseTileLayer) baseTileLayer.setUrl(TILE_URL_LIGHT);
 }
 
 /**

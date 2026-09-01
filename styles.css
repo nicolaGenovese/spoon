@@ -45,6 +45,10 @@ body.dark-mode {
   --shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
 }
 
+body.dark-mode .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(0.72) contrast(0.95) saturate(0.85);
+}
+
 
 * {
   box-sizing: border-box;

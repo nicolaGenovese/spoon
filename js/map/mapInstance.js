@@ -18,7 +18,7 @@ globalThis.baseTileLayer = L.tileLayer(TILE_URL_LIGHT, {
   keepBuffer: 5,
   updateWhenIdle: true,
   updateWhenZooming: false,
-  attribution: "&copy; OpenStreetMap contributors"
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
 }).addTo(map);
 
 /**

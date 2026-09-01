@@ -66,9 +66,9 @@ globalThis.FILTERS = [
 
 globalThis.FILTER_BY_ID = new Map(globalThis.FILTERS.map(filter => [filter.id, filter]));
 
-/** Tile Layer URLs for Light and Dark modes */
+/** Tile Layer URLs. Dark mode reuses OSM tiles and applies a CSS filter, avoiding key-gated basemap providers. */
 globalThis.TILE_URL_LIGHT = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
-globalThis.TILE_URL_DARK = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
+globalThis.TILE_URL_DARK = globalThis.TILE_URL_LIGHT;
 
 /** @type {number} Mean radius of Earth in meters for Haversine distance calculations */
 globalThis.EARTH_RADIUS_METERS = 6371000;
